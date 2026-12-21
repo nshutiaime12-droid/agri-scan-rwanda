@@ -525,15 +525,62 @@ def get_total_cropland_km2(district: str, sector: str = "All Sectors", cell: str
         float(ee.Number(area_dict.get("area", ee.Number(0))).getInfo() or 0.0), 1
     )
 
+def _timeseries_scale(sector: str, cell: str | None) -> int:
+    """Adaptive NDVI time-series scale (m): finer only where ROI is small.
+
+    District 30 m / sector 20 m / cell 10 m keeps pixel counts bounded
+    (a district at 10 m would be ~9x the pixels of 30 m) while a small
+    cell is no longer sampled away at the old blanket 100 m.
+    """
+    if cell:
+        return 10
+    if sector and sector != "All Sectors":
+        return 20
+    return 30
+
+
+def _weekly_windows(start: date, end: date, max_points: int = 30):
+    """Split [start, end] into at most ``max_points`` contiguous windows.
+
+    Weekly windows for ranges up to ~7 months; longer ranges widen the
+    window so Earth Engine work stays bounded regardless of date span.
+    Returns list of (window_start, window_end_exclusive, label_date).
+    """
+    total_days = (end - start).days + 1
+    if total_days <= 0:
+        return []
+    window_days = max(7, -(-total_days // max_points))  # ceil
+    windows = []
+    cur = start
+    while cur <= end:
+        nxt = min(cur + timedelta(days=window_days), end + timedelta(days=1))
+        windows.append((cur, nxt, cur))
+        cur = nxt
+    return windows
+
+
 @st.cache_data(show_spinner=False, ttl=3600)
 def get_ndvi_timeseries(
     district: str, sector: str, start_str: str, end_str: str,
     cell: str | None = None,
-) -> tuple[pd.DataFrame, float]:
+    version: str = "v2-adaptive-weekly-scl",
+) -> tuple[pd.DataFrame, float, str]:
+    """Cropland NDVI time series as bounded weekly median composites.
+
+    Performance: at most 30 window composites + 1 baseline reduction in a
+    single Earth Engine getInfo batch (previously one reduceRegion per
+    scene, unbounded), at adaptive scale (district 30 m, sector 20 m,
+    cell 10 m) with tileScale. SCL cloud/shadow masking comes from
+    _add_ndvi, consistent with the main stress map. ``version`` is part
+    of the cache key so results cached by the old 100 m code (including
+    sticky empty frames) are never reused. Empty results carry a reason
+    string instead of a silent blank chart.
+    """
     roi, _ = build_roi(district, sector, cell)
     start  = date.fromisoformat(start_str)
     end    = date.fromisoformat(end_str)
     wet    = _is_wet_season(start, end)
+    scale  = _timeseries_scale(sector, cell)
 
     s2 = (
         ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
@@ -541,28 +588,37 @@ def get_ndvi_timeseries(
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", MAX_CLOUD_PCT))
         .map(_add_ndvi)
     )
-
-    ic = s2.filterDate(start_str, str(end + timedelta(days=1)))  # end-inclusive
-    if ic.size().getInfo() == 0:
-        return pd.DataFrame(), 0.0
-
     crop_mask = _get_cropland_mask(roi)
 
-    def extract_mean(img: ee.Image) -> ee.Feature:
-        masked   = img.select("NDVI").updateMask(crop_mask)
-        mean_val = masked.reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8,
+    def window_feature(window) -> ee.Feature:
+        w_start, w_end, label = window
+        composite = (
+            s2.filterDate(str(w_start), str(w_end))
+            .select("NDVI").median()
+            .updateMask(crop_mask)
         )
-        return ee.Feature(None, {"date": img.date().format("YYYY-MM-dd"), "NDVI": mean_val.get("NDVI")})
+        mean_val = composite.reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=roi, scale=scale,
+            maxPixels=1e8, tileScale=4,
+        )
+        return ee.Feature(None, {
+            "date": str(label), "NDVI": mean_val.get("NDVI"),
+        })
 
-    fc      = ic.map(extract_mean).filter(ee.Filter.notNull(["NDVI"]))
+    windows = _weekly_windows(start, end)
+    fc = ee.FeatureCollection([window_feature(w) for w in windows])
+    fc = fc.filter(ee.Filter.notNull(["NDVI"]))
     records = [f["properties"] for f in fc.getInfo()["features"]]
     if not records:
-        return pd.DataFrame(), 0.0
+        return pd.DataFrame(), 0.0, (
+            "No clear cropland NDVI observations in this date range "
+            "(Sentinel-2 scenes with <30% cloud, SCL cloud/shadow pixels "
+            "masked). Widen the date range."
+        )
 
     df = pd.DataFrame(records)
     df["date"] = pd.to_datetime(df["date"])
-    df = df.groupby("date")["NDVI"].mean().reset_index().sort_values("date").set_index("date")
+    df = df.sort_values("date").set_index("date")
 
     baseline_ic = s2.filterDate("2019-01-01", "2025-01-01").filter(
         ee.Filter.Or(
@@ -575,17 +631,18 @@ def get_ndvi_timeseries(
             ee.Filter.calendarRange(6, 9, "month"),
         )
     )
-
     baseline_stats = (
         baseline_ic.select("NDVI").median().updateMask(crop_mask)
-        .reduceRegion(reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8)
+        .reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=roi, scale=scale,
+            maxPixels=1e8, tileScale=4,
+        )
     )
     baseline_mean = float(
         ee.Number(baseline_stats.get("NDVI", ee.Number(0))).getInfo() or 0.0
     )
-
     df["Seasonal Baseline"] = baseline_mean
-    return df, baseline_mean
+    return df, baseline_mean, ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -962,8 +1019,18 @@ def main() -> None:
 
     st.markdown("---")
 
-    # Map Creation
-    fmap = folium.Map(location=map_center, zoom_start=zoom_level, tiles="OpenStreetMap")
+    # Map Creation — preserve the user's centre/zoom across reruns.
+    # streamlit-folium returns the live centre/zoom; without feeding them
+    # back, every click reruns the script and the map snaps back to the
+    # default zoom. Reset only when the selected location (or UPI) changes.
+    location_key = f"{district}|{sector}|{cell or ''}|{upi}"
+    if st.session_state.get("map_location_key") != location_key:
+        st.session_state["map_location_key"] = location_key
+        st.session_state.pop("map_center", None)
+        st.session_state.pop("map_zoom", None)
+    saved_center = st.session_state.get("map_center") or map_center
+    saved_zoom = st.session_state.get("map_zoom") or zoom_level
+    fmap = folium.Map(location=saved_center, zoom_start=saved_zoom, tiles="OpenStreetMap")
     folium.TileLayer(
         tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
         attr="Google",
@@ -1060,8 +1127,15 @@ def main() -> None:
 
     map_data = st_folium(
         fmap, use_container_width=True, height=540, key="farm_map",
-        returned_objects=["last_active_drawing", "last_clicked"],
+        returned_objects=["last_active_drawing", "last_clicked", "center", "zoom"],
     )
+    if map_data:
+        if map_data.get("center"):
+            st.session_state["map_center"] = [
+                map_data["center"]["lat"], map_data["center"]["lng"],
+            ]
+        if map_data.get("zoom"):
+            st.session_state["map_zoom"] = map_data["zoom"]
 
     # Click-to-select an FTW predicted field
     if show_fields and ftw_features and map_data and map_data.get("last_clicked"):
@@ -1124,13 +1198,29 @@ def main() -> None:
         st.subheader(f"📈 Cropland NDVI — {location_label}  ({season_label})")
         try:
             with st.spinner("Fetching time-series…"):
-                ts_df, ts_baseline = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell)
+                ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell)
 
             if ts_df.empty:
-                st.info("No Sentinel-2 observations in the selected range.")
+                st.info(ts_reason or "No Sentinel-2 observations in the selected range.")
             else:
-                st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
-                st.caption(f"Cropland NDVI · Baseline = {season_label} median 2019–2024 ({round(ts_baseline, 3)}).")
+                # Points + line: a single weekly composite must still be
+                # visible (a lone line-chart point draws nothing).
+                chart_df = ts_df[["NDVI", "Seasonal Baseline"]].reset_index()
+                long_df = chart_df.melt(
+                    id_vars="date", var_name="Series", value_name="NDVI value",
+                )
+                st.scatter_chart(
+                    long_df, x="date", y="NDVI value", color="Series",
+                    y_label="NDVI",
+                )
+                if len(ts_df) > 1:
+                    st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
+                st.caption(
+                    f"Cropland NDVI, weekly median composites "
+                    f"({len(ts_df)} point{'s' if len(ts_df) != 1 else ''}) · "
+                    f"Baseline = {season_label} median 2019–2024 "
+                    f"({round(ts_baseline, 3)})."
+                )
         except Exception as exc:
             st.warning(f"Time-series error: {exc}")
 
