@@ -8,6 +8,8 @@ name: Precompute watchlists
 # Actions -> New repository secret). Until BOTH are added this workflow
 # cannot compute anything and will fail at the precompute step:
 #   EE_SERVICE_ACCOUNT_JSON  - full Earth Engine service-account JSON key
+#                              (raw JSON preferred; Streamlit secrets TOML
+#                              with a [gcp_service_account] table also works)
 #   EE_PROJECT               - Google Earth Engine project id
 # Never commit the key itself; it is read only from secrets.
 #
