@@ -22,11 +22,11 @@ on:
   workflow_dispatch:
     inputs:
       district:
-        description: "Only this district (blank = all 416 sectors)"
+        description: "Only this district, or District/Sector (blank = all 416 sectors unless sector is set)"
         required: false
         type: string
       sector:
-        description: "Only this sector (needs district)"
+        description: "Only this sector (district optional if sector name is unique)"
         required: false
         type: string
       villages:
@@ -73,8 +73,10 @@ jobs:
             exit 1
           fi
           args=()
-          if [ -n "$INPUT_DISTRICT" ]; then
-            args+=(--district "$INPUT_DISTRICT")
+          if [ -n "$INPUT_DISTRICT" ] || [ -n "$INPUT_SECTOR" ]; then
+            if [ -n "$INPUT_DISTRICT" ]; then
+              args+=(--district "$INPUT_DISTRICT")
+            fi
             if [ -n "$INPUT_SECTOR" ]; then
               args+=(--sector "$INPUT_SECTOR")
             fi
