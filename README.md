@@ -117,3 +117,7 @@ terms, so the full dataset is deliberately **not** redistributed in this
 repository; the app fetches only the chosen cell's villages (cached 24 h)
 and degrades to cell level if the service is unreachable. Village
 identity is composite (`District|Sector|Cell|village_id`).
+
+## Performance (balanced caching)
+
+Anomaly summaries (incl. 2019-2024 baseline) are cached per district/sector/cell/village + date range for 6 h; rain stats cached 6 h, SOC/total cropland 24 h. Summary areas use adaptive scale (district 30 m, sector 20 m, cell/village 10 m; stressed and total always same scale, labelled in-app). SOC computes only when its layer is enabled. First load for a new area/date range still pays Earth Engine cold computation; repeat views and map clicks reuse cache.
