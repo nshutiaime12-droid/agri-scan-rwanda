@@ -108,3 +108,12 @@ Before any live sending:
 ## Boundary data
 
 Sector/cell geometries use composite keys (`District|Sector`, `District|Sector|Cell`) in `rwanda_sectors.json` / `rwanda_cells.json`, with dropdowns generated into `boundary_index.json` by `scripts/regenerate_boundaries.py` (416 sectors, 2,148 cell features; one split cell polygon merged). Name-only keys previously overwrote duplicate place names — e.g. Gashora showed 2 of its 5 cells.
+
+Village (Umudugudu) boundaries are queried live, per selected cell only,
+from the NISR "Village Boundary 2022 (Open Data)" ArcGIS FeatureServer
+(14,816 villages, updated in 2022 census mapping). The service states
+copyright "produced by NISR in 2022" but publishes no explicit licence
+terms, so the full dataset is deliberately **not** redistributed in this
+repository; the app fetches only the chosen cell's villages (cached 24 h)
+and degrades to cell level if the service is unreachable. Village
+identity is composite (`District|Sector|Cell|village_id`).

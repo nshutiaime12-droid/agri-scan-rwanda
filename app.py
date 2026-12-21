@@ -1,6 +1,8 @@
 import os
 import json
 import logging
+import urllib.parse
+import urllib.request
 from functools import lru_cache
 from datetime import date, timedelta
 
@@ -75,6 +77,81 @@ def _load_cell_geometries() -> dict:
     except FileNotFoundError:
         logger.warning("Cell geometry file not found: %s", _CELL_GEOM_PATH)
         return {}
+
+# Village (Umudugudu) boundaries: NISR "Village Boundary 2022 (Open Data)"
+# ArcGIS FeatureServer, 14,816 villages updated in 2022 census mapping.
+# The service states copyright "produced by NISR in 2022" but publishes no
+# explicit licence terms, so the full dataset is NOT redistributed in this
+# public repo. Instead the app queries the service at runtime for ONLY the
+# selected cell's villages (typically 5-15 polygons) and caches the result.
+VILLAGE_SERVICE_URL = (
+    "https://services5.arcgis.com/deNm5epdmeZgcm16/ArcGIS/rest/services/"
+    "Village_Boundary_2022/FeatureServer/3/query"
+)
+VILLAGE_ATTRIBUTION = (
+    "Village boundaries: NISR Village Boundary 2022 (Open Data), "
+    "queried live for the selected cell only."
+)
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def fetch_cell_villages(district: str, sector: str, cell: str) -> tuple[list[dict], str]:
+    """Villages inside one cell, queried live from the NISR service.
+
+    Returns (villages, error). Each village: {name, village_id, geometry}
+    with composite identity district|sector|cell|village_id, so duplicate
+    village names elsewhere in Rwanda can never collide. Only the
+    selected cell is ever loaded -- never all 14,816 villages. On any
+    network/service failure returns ([], reason) so the app degrades to
+    cell level instead of crashing.
+    """
+    def _esc(value: str) -> str:
+        return value.replace("'", "''")
+
+    where = (
+        f"UPPER(district)=UPPER('{_esc(district)}') AND "
+        f"UPPER(sector)=UPPER('{_esc(sector)}') AND "
+        f"UPPER(cell)=UPPER('{_esc(cell)}')"
+    )
+    params = {
+        "where": where,
+        "outFields": "district,sector,cell,village,village_id",
+        "returnGeometry": "true",
+        "geometryPrecision": 6,
+        "resultRecordCount": 2000,
+        "f": "geojson",
+    }
+    url = VILLAGE_SERVICE_URL + "?" + urllib.parse.urlencode(params)
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "AgriScan-Rwanda/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        logger.warning("Village query failed for %s|%s|%s: %s", district, sector, cell, exc)
+        return [], f"Village service unreachable ({exc}). Cell-level results still work."
+    if "error" in payload:
+        return [], f"Village service error: {payload['error']}. Cell-level results still work."
+    villages = []
+    for feature in payload.get("features", []):
+        props = feature.get("properties", {})
+        if not feature.get("geometry") or not props.get("village"):
+            continue
+        villages.append({
+            "name": props["village"],
+            "village_id": str(props.get("village_id", "")),
+            "key": f"{district}|{sector}|{cell}|{props.get('village_id', props['village'])}",
+            "geometry": feature["geometry"],
+        })
+    villages.sort(key=lambda v: v["name"])
+    if not villages:
+        return [], (
+            f"No villages returned for {cell} ({sector}, {district}) -- "
+            "name spelling may differ in the NISR layer. Cell-level results still work."
+        )
+    return villages, ""
+
 
 SEVERE_STRESS_ZSCORE = -1.0 
 SOC_CONVERSION_FACTOR  = 10.0
@@ -202,7 +279,8 @@ def _lookup_geometry(geoms: dict, *names: str):
     return geoms.get("|".join(names))
 
 
-def build_roi(district: str, sector: str, cell: str | None = None) -> tuple[ee.Geometry, bool]:
+def build_roi(district: str, sector: str, cell: str | None = None,
+              village_id: str | None = None) -> tuple[ee.Geometry, bool]:
     """Return (roi, is_sector_or_cell_mode).
 
     Raises ValueError with a user-facing message when the requested
@@ -231,6 +309,18 @@ def build_roi(district: str, sector: str, cell: str | None = None) -> tuple[ee.G
                 "can be fixed; no statistics were computed for a wrong area."
             )
         return roi
+
+    if village_id and cell and cell != "All Cells":
+        villages, village_error = fetch_cell_villages(district, sector, cell)
+        match = next((v for v in villages if v["village_id"] == village_id), None)
+        if match is None:
+            raise ValueError(
+                village_error or
+                f"Village boundary not found for id {village_id} "
+                f"({cell}, {sector}, {district}). No statistics were "
+                "computed; please choose another village or All Villages."
+            )
+        return _intersect(match["geometry"], f"village {match['name']}"), True
 
     if cell and cell != "All Cells":
         geom = _lookup_geometry(_load_cell_geometries(), district, sector, cell)
@@ -372,8 +462,14 @@ def compute_ndvi_anomaly(
     )
 
     # Current NDVI and NDMI medians
-    current_ndvi = current_ic.select("NDVI").median().updateMask(combined_mask)
-    current_ndmi = current_ic.select("NDMI").median().updateMask(combined_mask)
+    # Mask per-image BEFORE compositing. A median/mean composite loses its
+    # projection, and updateMask() then fails against the projected
+    # WorldCover mask ("if one image has a projection, the other must
+    # also have a projection. Got 0 and 1"). Single-scene windows kept a
+    # projection, which is why this only surfaced on multi-scene ranges.
+    masked_current = current_ic.map(lambda img: img.updateMask(combined_mask))
+    current_ndvi = masked_current.select("NDVI").median()
+    current_ndmi = masked_current.select("NDMI").median()
 
     # Z-score on NDVI (primary stress indicator)
     ndvi_std = std_img.select("NDVI").rename("NDVI")
@@ -382,7 +478,7 @@ def compute_ndvi_anomaly(
     # NDMI anomaly — vegetation water content change vs baseline
     ndmi_baseline_mean = mean_img.select("NDMI")
     ndmi_anomaly_img   = current_ndmi.subtract(ndmi_baseline_mean).clip(roi)
-    ndmi_stats = ndmi_anomaly_img.updateMask(combined_mask).reduceRegion(
+    ndmi_stats = ndmi_anomaly_img.reduceRegion(  # already cropland-masked via inputs
         reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8
     )
     ndmi_mean = float(ee.Number(ndmi_stats.get("NDMI", ee.Number(0))).getInfo() or 0.0)
@@ -513,8 +609,9 @@ def compute_soc_stats(roi: ee.Geometry) -> tuple[float | None, str]:
 
 
 @st.cache_data(show_spinner=False, ttl=86400)
-def get_total_cropland_km2(district: str, sector: str = "All Sectors", cell: str | None = None) -> float:
-    roi, _ = build_roi(district, sector, cell)
+def get_total_cropland_km2(district: str, sector: str = "All Sectors", cell: str | None = None,
+                           village_id: str | None = None) -> float:
+    roi, _ = build_roi(district, sector, cell, village_id)
     crop_mask = _get_cropland_mask(roi)
     area_dict = (
         ee.Image.pixelArea().divide(1e6)
@@ -563,7 +660,8 @@ def _weekly_windows(start: date, end: date, max_points: int = 30):
 def get_ndvi_timeseries(
     district: str, sector: str, start_str: str, end_str: str,
     cell: str | None = None,
-    version: str = "v2-adaptive-weekly-scl",
+    village_id: str | None = None,
+    version: str = "v3-mask-before-composite",
 ) -> tuple[pd.DataFrame, float, str]:
     """Cropland NDVI time series as bounded weekly median composites.
 
@@ -576,7 +674,7 @@ def get_ndvi_timeseries(
     sticky empty frames) are never reused. Empty results carry a reason
     string instead of a silent blank chart.
     """
-    roi, _ = build_roi(district, sector, cell)
+    roi, _ = build_roi(district, sector, cell, village_id)
     start  = date.fromisoformat(start_str)
     end    = date.fromisoformat(end_str)
     wet    = _is_wet_season(start, end)
@@ -589,13 +687,17 @@ def get_ndvi_timeseries(
         .map(_add_ndvi)
     )
     crop_mask = _get_cropland_mask(roi)
+    # Mask cropland per-image BEFORE weekly compositing: a median
+    # composite has no projection, so composite.updateMask(crop_mask)
+    # raised "if one image has a projection, the other must also have a
+    # projection. Got 0 and 1" on multi-scene windows (user-reported).
+    s2 = s2.map(lambda img: img.updateMask(crop_mask))
 
     def window_feature(window) -> ee.Feature:
         w_start, w_end, label = window
         composite = (
             s2.filterDate(str(w_start), str(w_end))
             .select("NDVI").median()
-            .updateMask(crop_mask)
         )
         mean_val = composite.reduceRegion(
             reducer=ee.Reducer.mean(), geometry=roi, scale=scale,
@@ -632,7 +734,7 @@ def get_ndvi_timeseries(
         )
     )
     baseline_stats = (
-        baseline_ic.select("NDVI").median().updateMask(crop_mask)
+        baseline_ic.select("NDVI").median()  # cropland-masked per-image above
         .reduceRegion(
             reducer=ee.Reducer.mean(), geometry=roi, scale=scale,
             maxPixels=1e8, tileScale=4,
@@ -859,8 +961,37 @@ def main() -> None:
     selected_cell = st.sidebar.selectbox("Cell (Akagari)", cell_options)
     cell = None if selected_cell == "All Cells" else selected_cell
 
-    st.sidebar.markdown("---")
-    village = st.sidebar.text_input("Village (Umudugudu)", placeholder="e.g., Ubumwe")
+    # Village level: only the selected cell's villages are queried live
+    # from NISR (cached 24 h); the full 14,816-village dataset is never
+    # loaded into the app. Optional: default is the whole cell.
+    village = None
+    village_id = None
+    cell_villages: list[dict] = []
+    if cell:
+        cell_villages, village_error = fetch_cell_villages(district, sector, cell)
+        if village_error:
+            st.sidebar.warning(village_error)
+        elif cell_villages:
+            names = [v["name"] for v in cell_villages]
+            # Disambiguate duplicate names within the cell by village_id.
+            labels = [
+                name if names.count(name) == 1 else f"{name} ({v['village_id']})"
+                for name, v in zip(names, cell_villages)
+            ]
+            selected_village = st.sidebar.selectbox(
+                "Village (Umudugudu)", ["All Villages"] + labels
+            )
+            if selected_village != "All Villages":
+                chosen = cell_villages[labels.index(selected_village)]
+                village = chosen["name"]
+                village_id = chosen["village_id"]
+            st.sidebar.caption(
+                f"{len(cell_villages)} villages in {cell}. {VILLAGE_ATTRIBUTION}"
+            )
+    else:
+        st.sidebar.selectbox(
+            "Village (Umudugudu)", ["Select a cell first"], disabled=True
+        )
 
     st.sidebar.markdown("---")
     upi_input = st.sidebar.text_input("🆔 UPI (Parcel ID)", placeholder="e.g., 3/03/04/01/123")
@@ -895,17 +1026,17 @@ def main() -> None:
         st.sidebar.caption(FTW_ATTRIBUTION)
 
     try:
-        roi, is_sector_mode = build_roi(district, sector, cell)
+        roi, is_sector_mode = build_roi(district, sector, cell, village_id)
     except ValueError as exc:
         st.error(str(exc))
         st.stop()
-    location_label = cell if (cell and cell != 'All Cells') else (sector if is_sector_mode else district)
+    location_label = village or (cell if (cell and cell != 'All Cells') else (sector if is_sector_mode else district))
     wet            = _is_wet_season(start_date, end_date)
     season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
 
     with st.spinner("Computing geospatial indicators..."):
         ndvi_anomaly, stress_km2, baseline_mean, ndmi_mean, _, n_images = compute_ndvi_anomaly(roi, start_date, end_date)
-        total_cropland_km2 = get_total_cropland_km2(district, sector, cell)
+        total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
         stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
         rain_anomaly = compute_rain_anomaly(roi, start_date, end_date)
         soc_layer = get_soc_layer(roi)
@@ -958,7 +1089,7 @@ def main() -> None:
         try:
             coords     = roi.centroid(maxError=1).coordinates().getInfo()
             map_center = [coords[1], coords[0]]
-            zoom_level = 14 if is_sector_mode else 11
+            zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
         except Exception:
             pass
 
@@ -1023,7 +1154,7 @@ def main() -> None:
     # streamlit-folium returns the live centre/zoom; without feeding them
     # back, every click reruns the script and the map snaps back to the
     # default zoom. Reset only when the selected location (or UPI) changes.
-    location_key = f"{district}|{sector}|{cell or ''}|{upi}"
+    location_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}|{upi}"
     if st.session_state.get("map_location_key") != location_key:
         st.session_state["map_location_key"] = location_key
         st.session_state.pop("map_center", None)
@@ -1047,10 +1178,31 @@ def main() -> None:
                 "weight":      3,
                 "fillOpacity": 0.15,
             },
-            tooltip=f"{('Cell' if cell else 'Sector') if is_sector_mode else 'District'}: {location_label}",
+            tooltip=f"{'Village' if village_id else ('Cell' if cell else 'Sector') if is_sector_mode else 'District'}: {location_label}",
         ).add_to(fmap)
     except Exception as exc:
         logger.warning("ROI boundary error: %s", exc)
+
+    if cell_villages:
+        try:
+            folium.GeoJson(
+                {"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "geometry": v["geometry"],
+                     "properties": {"village": v["name"]}}
+                    for v in cell_villages
+                ]},
+                name=f"Villages in {cell} (NISR 2022)",
+                show=True,
+                style_function=lambda _: {
+                    "color": "#7b3294", "weight": 1,
+                    "fillColor": "#7b3294", "fillOpacity": 0.03,
+                },
+                tooltip=folium.GeoJsonTooltip(
+                    fields=["village"], aliases=["Village (Umudugudu)"]
+                ),
+            ).add_to(fmap)
+        except Exception as exc:
+            logger.warning("Village layer error: %s", exc)
 
     if parcel_data:
         folium.Marker(
@@ -1161,9 +1313,9 @@ def main() -> None:
     # Location Details Section
     st.markdown("### 📍 Farm Location Details")
     lc1, lc2, lc3, lc4 = st.columns(4)
-    lc1.metric("Sector (Umurenge)", location_label)
+    lc1.metric("Sector (Umurenge)", sector if sector != "All Sectors" else "Not specified")
     lc2.metric("Cell (Akagari)", cell or "Not specified")
-    lc3.metric("Village (Umudugudu)", village or "Not specified")
+    lc3.metric("Village (Umudugudu)", village or ("All villages" if cell else "Not specified"))
     lc4.metric("UPI Parcel ID", upi or "Draw on map")
 
     # Plot analytics based on drawn geometry (same stats as selected field)
@@ -1198,7 +1350,7 @@ def main() -> None:
         st.subheader(f"📈 Cropland NDVI — {location_label}  ({season_label})")
         try:
             with st.spinner("Fetching time-series…"):
-                ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell)
+                ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell, village_id)
 
             if ts_df.empty:
                 st.info(ts_reason or "No Sentinel-2 observations in the selected range.")
@@ -1315,6 +1467,7 @@ def main() -> None:
         "District":              district,
         "Sector":                sector,
         "Cell":                  cell or "All",
+        "Village":               village or "All",
         "Season":                "Wet" if wet else "Dry",
         "Start Date":            start_date,
         "End Date":              end_date,
