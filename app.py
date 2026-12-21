@@ -1020,9 +1020,12 @@ def main() -> None:
                     folium.GeoJson(
                         {"type": "FeatureCollection", "features": ftw_features},
                         name="FTW predicted fields",
+                        show=True,
+                        # Dark outline, no fill: white 1px was invisible
+                        # over the coloured stress raster (user-reported).
                         style_function=lambda _: {
-                            "color": "#ffffff", "weight": 1,
-                            "fillColor": "#ffffff", "fillOpacity": 0.05,
+                            "color": "#111111", "weight": 2,
+                            "fillColor": "#111111", "fillOpacity": 0,
                         },
                         tooltip=folium.GeoJsonTooltip(
                             fields=["metrics:area", "confidence"],
