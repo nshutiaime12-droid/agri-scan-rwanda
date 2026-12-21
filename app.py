@@ -8,7 +8,6 @@ import ee
 import folium
 import pandas as pd
 import streamlit as st
-import africastalking
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 from supabase import create_client, Client
@@ -29,9 +28,19 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────────────
 # CONSTANTS & PATHS
 # ─────────────────────────────────────────────────────────────────────────────
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://neskcsbhdzrtdkintqgg.supabase.co")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_XUoeoM27WFCugu3pRLx4Wg_WTled...")
-EE_PROJECT   = os.environ.get("EE_PROJECT",   "proven-record-503516-h2")
+def _secret(name: str) -> str | None:
+    """Read a secret from Streamlit secrets or the environment. No defaults:
+    credentials must never be hard-coded in this public repository."""
+    try:
+        value = st.secrets.get(name)
+    except Exception:
+        value = None
+    return value or os.environ.get(name) or None
+
+
+SUPABASE_URL = _secret("SUPABASE_URL")
+SUPABASE_KEY = _secret("SUPABASE_KEY")
+EE_PROJECT   = _secret("EE_PROJECT")
 
 DISTRICT_SECTORS: dict[str, list[str]] = {
     "Bugesera": ["Gashora", "Juru", "Kamabuye", "Mareba", "Mayange", "Musenyi", "Mwogo", "Ngeruka", "Ntarama", "Nyamata", "Nyarugenge", "Rilima", "Ruhuha", "Rweru", "Shyara"],
@@ -459,6 +468,7 @@ def _load_sector_geometries() -> dict:
         with open(_SECTOR_GEOM_PATH) as f:
             return json.load(f)
     except FileNotFoundError:
+        logger.warning("Sector geometry file not found: %s", _SECTOR_GEOM_PATH)
         return {}
 
 @lru_cache(maxsize=1)
@@ -467,6 +477,7 @@ def _load_cell_geometries() -> dict:
         with open(_CELL_GEOM_PATH) as f:
             return json.load(f)
     except FileNotFoundError:
+        logger.warning("Cell geometry file not found: %s", _CELL_GEOM_PATH)
         return {}
 
 SEVERE_STRESS_ZSCORE = -1.0 
@@ -483,6 +494,9 @@ MODERATE_ALERT_PCT =  5.0
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner=False)
 def get_supabase() -> Client | None:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        logger.warning("Supabase not configured (SUPABASE_URL/SUPABASE_KEY missing); UPI lookup disabled.")
+        return None
     try:
         return create_client(SUPABASE_URL, SUPABASE_KEY)
     except Exception as exc:
@@ -497,16 +511,19 @@ def init_earth_engine() -> bool:
             credentials = ee.ServiceAccountCredentials(
                 creds_dict["client_email"], key_data=json.dumps(creds_dict)
             )
-            ee.Initialize(credentials, project=EE_PROJECT)
+            ee.Initialize(credentials, project=EE_PROJECT or creds_dict.get("project_id"))
         elif "EE_PRIVATE_KEY_JSON" in st.secrets:
             key_json = st.secrets.get("EE_PRIVATE_KEY_JSON")
             key_data = json.loads(key_json)
             credentials = ee.ServiceAccountCredentials(
                 key_data["client_email"], key_data=key_data
             )
-            ee.Initialize(credentials, project=EE_PROJECT)
-        else:
+            ee.Initialize(credentials, project=EE_PROJECT or key_data.get("project_id"))
+        elif EE_PROJECT:
             ee.Initialize(project=EE_PROJECT)
+        else:
+            logger.error("EE_PROJECT secret/env var not configured.")
+            return False
         _ = ee.Number(1).add(1).getInfo()
         return True
     except Exception as exc:
@@ -528,15 +545,12 @@ def send_sms_alert(
     Returns (number_sent, status_message).
     """
     try:
-        at_username = st.secrets.get("AT_USERNAME", "sandbox")
-        at_api_key  = st.secrets.get(
-            "AT_API_KEY",
-            "atsk_a851e00bec541799c7b1bd372a2c58cfea6317409b096bf6d3651d2655da7c267d6d9ca3"
-        )
-        sender_id   = st.secrets.get("AT_SENDER_ID", "AgriScan")
+        at_username = _secret("AT_USERNAME")
+        at_api_key = _secret("AT_API_KEY")
+        sender_id   = _secret("AT_SENDER_ID") or "AgriScan"
 
-        if not at_api_key:
-            return 0, "Africa's Talking API key not configured."
+        if not at_username or not at_api_key:
+            return 0, "Africa's Talking not configured (AT_USERNAME/AT_API_KEY secrets missing). SMS alerts are disabled."
 
         # Fetch contacts for this district
         query = supabase_client.table("contacts").select("*").eq("district", district).eq("active", True)
@@ -583,7 +597,26 @@ def add_ee_layer(fmap: folium.Map, ee_image: ee.Image, vis_params: dict, name: s
         control=True,
     ).add_to(fmap)
 
+def _lookup_geometry(geoms: dict, *names: str):
+    """Try composite keys first (district|sector|cell), then plain name."""
+    keys = []
+    for sep in ("|", "/", " - ", "_"):
+        keys.append(sep.join(names))
+    keys.append(names[-1])
+    for key in keys:
+        if key in geoms:
+            return geoms[key]
+    return None
+
+
 def build_roi(district: str, sector: str, cell: str | None = None) -> tuple[ee.Geometry, bool]:
+    """Return (roi, is_sector_or_cell_mode).
+
+    Raises ValueError with a user-facing message when the requested
+    sector/cell geometry is missing or does not overlap the district.
+    There is deliberately NO silent fallback buffer labelled as a
+    sector/cell: a wrong boundary silently corrupts every statistic.
+    """
     gaul = ee.FeatureCollection("FAO/GAUL/2015/level2")
     district_geom = gaul.filter(
         ee.Filter.And(
@@ -592,41 +625,70 @@ def build_roi(district: str, sector: str, cell: str | None = None) -> tuple[ee.G
         )
     ).geometry()
 
-    # Cell level — only attempt if cell belongs to selected sector
-    if cell and cell != "All Cells":
-        cell_geoms = _load_cell_geometries()
-        if cell in cell_geoms:
-            try:
-                candidate = ee.Geometry(cell_geoms[cell])
-                roi = district_geom.intersection(candidate, maxError=10)
-                # Validate — if area is suspiciously large fall back to sector
-                area = roi.area(maxError=100).getInfo()
-                if area > 0:
-                    return roi, True
-            except Exception as exc:
-                logger.warning("Cell ROI failed (%s), falling back to sector: %s", cell, exc)
+    def _intersect(candidate_geojson, label: str) -> ee.Geometry:
+        candidate = ee.Geometry(candidate_geojson)
+        roi = district_geom.intersection(candidate, maxError=10)
+        area = roi.area(maxError=100).getInfo()
+        cand_area = candidate.area(maxError=100).getInfo()
+        if not area or area <= 0 or (cand_area and area < 0.01 * cand_area):
+            raise ValueError(
+                f"Boundary for {label} does not overlap {district} district. "
+                "This usually means a duplicate place name picked the wrong "
+                "geometry. Please report this location so the boundary file "
+                "can be fixed; no statistics were computed for a wrong area."
+            )
+        return roi
 
-    # Sector level
+    if cell and cell != "All Cells":
+        geom = _lookup_geometry(_load_cell_geometries(), district, sector, cell)
+        if geom is None:
+            raise ValueError(
+                f"Cell boundary not found for {cell} ({sector}, {district}). "
+                "No statistics were computed; please choose another cell or "
+                "report this missing boundary."
+            )
+        return _intersect(geom, f"cell {cell}"), True
+
     if sector and sector != "All Sectors":
-        sector_geoms = _load_sector_geometries()
-        if sector in sector_geoms:
-            try:
-                candidate = ee.Geometry(sector_geoms[sector])
-                roi = district_geom.intersection(candidate, maxError=10)
-                area = roi.area(maxError=100).getInfo()
-                if area > 0:
-                    return roi, True
-            except Exception as exc:
-                logger.warning("Sector ROI failed (%s), falling back to district: %s", sector, exc)
-        # Fallback: 5 km buffer around district centroid
-        candidate = district_geom.centroid(maxError=1).buffer(5_000)
-        return district_geom.intersection(candidate, maxError=10), True
+        geom = _lookup_geometry(_load_sector_geometries(), district, sector)
+        if geom is None:
+            raise ValueError(
+                f"Sector boundary not found for {sector} ({district}). "
+                "No statistics were computed; please choose another sector or "
+                "report this missing boundary."
+            )
+        return _intersect(geom, f"sector {sector}"), True
 
     return district_geom, False
 
 def _is_wet_season(start: date, end: date) -> bool:
-    mid_month = ((start.month + end.month) // 2) or start.month
-    return mid_month in WET_MONTHS
+    """Wet if the majority of days in [start, end] fall in wet months.
+
+    The previous mid-month average classified the app's own default
+    Oct-May window as dry ((10+5)//2 = 7), comparing wet-season crops
+    against a dry-season baseline.
+    """
+    if end < start:
+        start, end = end, start
+    total_days = (end - start).days + 1
+    wet_days = 0
+    day = start
+    while day <= end:
+        if day.month in WET_MONTHS:
+            # jump to end of this month or end date, whichever is sooner
+            if day.month == 12:
+                month_end = date(day.year, 12, 31)
+            else:
+                month_end = date(day.year, day.month + 1, 1) - timedelta(days=1)
+            jump_to = min(month_end, end)
+            wet_days += (jump_to - day).days + 1
+            day = jump_to + timedelta(days=1)
+        else:
+            if day.month == 12:
+                day = date(day.year + 1, 1, 1)
+            else:
+                day = date(day.year, day.month + 1, 1)
+    return wet_days * 2 > total_days
 
 def _get_cropland_mask(roi: ee.Geometry) -> ee.Image:
     return (
@@ -641,6 +703,14 @@ def _add_ndvi(img: ee.Image) -> ee.Image:
     NDVI = (NIR-Red)/(NIR+Red) using B8, B4
     NDMI = (NIR-SWIR)/(NIR+SWIR) using B8, B11 — vegetation water content
     """
+    # Per-pixel cloud/shadow/snow masking via Scene Classification Layer.
+    # SCL classes masked out: 3 cloud shadow, 8/9 cloud, 10 cirrus, 11 snow.
+    scl = img.select("SCL")
+    clear = (
+        scl.neq(3).And(scl.neq(8)).And(scl.neq(9))
+        .And(scl.neq(10)).And(scl.neq(11))
+    )
+    img = img.updateMask(clear)
     ndvi = img.normalizedDifference(["B8", "B4"]).rename("NDVI")
     ndmi = img.normalizedDifference(["B8", "B11"]).rename("NDMI")
     return img.addBands([ndvi, ndmi])
@@ -665,9 +735,13 @@ def compute_ndvi_anomaly(
     if total_count == 0:
         return None, 0.0, 0.0, 0.0, 0.0, 0
 
-    water_mask    = s2.first().normalizedDifference(["B3", "B8"]).lte(0.0)
+    # NOTE: no ROI-dependent water mask. The previous mask came from
+    # s2.first() (an arbitrary earliest scene per ROI), so district and
+    # sector computations masked different pixels and stressed area was
+    # not monotonic district -> sector. Cropland mask only, identical
+    # for every ROI; clouds are masked per-pixel via SCL in _add_ndvi.
     crop_mask     = _get_cropland_mask(roi)
-    combined_mask = water_mask.And(crop_mask)
+    combined_mask = crop_mask
 
     s2_both = s2.map(_add_ndvi)
     wet      = _is_wet_season(start, end)
@@ -684,10 +758,13 @@ def compute_ndvi_anomaly(
         )
 
     baseline_ic = (s2_both.select(["NDVI","NDMI"])
-                   .filterDate("2019-01-01", "2024-12-31")
+                   .filterDate("2019-01-01", "2025-01-01")  # end-exclusive: includes 2024-12-31
                    .filter(baseline_filter))
-    current_ic  = s2_both.filterDate(str(start), str(end))
+    # filterDate end is exclusive; +1 day makes the selected end inclusive.
+    current_ic  = s2_both.filterDate(str(start), str(end + timedelta(days=1)))
     n_images    = current_ic.size().getInfo()
+    if n_images == 0:
+        return None, 0.0, 0.0, 0.0, 0.0, 0
 
     masked_baseline = baseline_ic.map(lambda img: img.updateMask(combined_mask))
     mean_img = masked_baseline.mean()
@@ -722,7 +799,7 @@ def compute_ndvi_anomaly(
     area_dict   = (
         ee.Image.pixelArea().divide(1e6)
         .updateMask(stress_mask)
-        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=20, maxPixels=1e9)
+        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=10, maxPixels=1e9, tileScale=4)
     )
     stress_km2 = round(
         float(ee.Number(area_dict.get("area", ee.Number(0))).getInfo() or 0.0), 1
@@ -730,13 +807,49 @@ def compute_ndvi_anomaly(
 
     return z_score, stress_km2, baseline_mean, ndmi_mean, 0.0, n_images
 
-def compute_rain_anomaly(roi: ee.Geometry, start: date, end: date) -> ee.Image:
+def _rain_anomaly_image(roi: ee.Geometry, start: date, end: date) -> ee.Image:
+    """CHIRPS rainfall anomaly % for [start, end] (inclusive) versus the
+    mean of the SAME calendar window in baseline years.
+
+    The previous version compared a short selected window against an
+    average full year, producing about -92.6% for a ~27-day window
+    (27/365 - 1). That was a formula bug, not missing data.
+    """
     chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").filterBounds(roi)
-    current_sum     = chirps.filterDate(str(start), str(end)).select("precipitation").sum()
-    historical_avg = (
-        chirps.filterDate("2020-01-01", "2024-12-31").select("precipitation").sum().divide(5)
+    duration = end - start
+    current_sum = (
+        chirps.filterDate(str(start), str(end + timedelta(days=1)))
+        .select("precipitation").sum()
     )
-    return current_sum.subtract(historical_avg).divide(historical_avg).multiply(100).clip(roi)
+    baseline_sums = []
+    for year in range(2020, 2025):
+        try:
+            b_start = date(year, start.month, start.day)
+        except ValueError:  # 29 Feb -> 28 Feb in non-leap baseline years
+            b_start = date(year, start.month, 28)
+        b_end = b_start + duration
+        if b_end >= start:
+            continue  # never let the baseline overlap the current window
+        baseline_sums.append(
+            chirps.filterDate(str(b_start), str(b_end + timedelta(days=1)))
+            .select("precipitation").sum()
+        )
+    if not baseline_sums:
+        raise ValueError("No non-overlapping baseline years for rainfall window.")
+    historical_avg = ee.ImageCollection(baseline_sums).mean()
+    anomaly = (
+        current_sum.subtract(historical_avg)
+        .divide(historical_avg)
+        .multiply(100)
+        .updateMask(historical_avg.gt(1))  # avoid divide-by-near-zero artefacts
+        .clip(roi)
+    )
+    return anomaly.rename("precipitation")
+
+
+def compute_rain_anomaly(roi: ee.Geometry, start: date, end: date) -> ee.Image:
+    return _rain_anomaly_image(roi, start, end)
+
 
 def get_soc_layer(roi: ee.Geometry) -> ee.Image:
     return (
@@ -746,21 +859,18 @@ def get_soc_layer(roi: ee.Geometry) -> ee.Image:
         .clip(roi)
     )
 
-def compute_rain_stats(roi: ee.Geometry, start: date, end: date) -> tuple[float, str]:
-    """
-    Mean rainfall anomaly % over the ROI.
-    Returns (anomaly_pct, status_label).
-    """
+def compute_rain_stats(roi: ee.Geometry, start: date, end: date) -> tuple[float | None, str]:
+    """Mean same-calendar-window rainfall anomaly % over the ROI.
+    Returns (None, label) when it cannot be computed — never a silent 0."""
     try:
-        chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").filterBounds(roi)
-        current_sum    = chirps.filterDate(str(start), str(end)).select("precipitation").sum()
-        historical_avg = chirps.filterDate("2020-01-01","2024-12-31").select("precipitation").sum().divide(5)
-        anomaly_img    = current_sum.subtract(historical_avg).divide(historical_avg).multiply(100).clip(roi)
+        anomaly_img = _rain_anomaly_image(roi, start, end)
         stats = anomaly_img.reduceRegion(
             reducer=ee.Reducer.mean(), geometry=roi, scale=5000, maxPixels=1e8
         )
         val = ee.Number(stats.get("precipitation", ee.Number(0))).getInfo()
-        pct = round(float(val or 0), 1)
+        if val is None:
+            return None, "— not computed"
+        pct = round(float(val), 1)
         if pct < -20:
             label = "🔴 Rainfall Deficit"
         elif pct < -10:
@@ -770,14 +880,16 @@ def compute_rain_stats(roi: ee.Geometry, start: date, end: date) -> tuple[float,
         else:
             label = "🟢 Near Normal"
         return pct, label
-    except Exception:
-        return 0.0, "—"
+    except Exception as exc:
+        logger.warning("Rainfall stats failed: %s", exc)
+        return None, "— not computed"
 
 
-def compute_soc_stats(roi: ee.Geometry) -> tuple[float, str]:
+def compute_soc_stats(roi: ee.Geometry) -> tuple[float | None, str]:
     """
     Mean soil organic carbon (g/kg) over cropland in the ROI.
-    FAO thresholds: <20 = Low, 20-40 = Medium, >40 = High
+    Indicative bands used by this app: <20 = Low, 20-40 = Medium, >40 = High g/kg.
+    These are display bands, not cited FAO thresholds.
     """
     try:
         crop_mask = _get_cropland_mask(roi)
@@ -792,7 +904,9 @@ def compute_soc_stats(roi: ee.Geometry) -> tuple[float, str]:
             reducer=ee.Reducer.mean(), geometry=roi, scale=250, maxPixels=1e8
         )
         val = ee.Number(stats.get("soc_0-5cm_mean", ee.Number(0))).getInfo()
-        soc_val = round(float(val or 0), 1)
+        if val is None:
+            return None, "— not computed"
+        soc_val = round(float(val), 1)
         if soc_val < 20:
             label = "🔴 Low SOC (<20 g/kg)"
         elif soc_val < 40:
@@ -800,8 +914,9 @@ def compute_soc_stats(roi: ee.Geometry) -> tuple[float, str]:
         else:
             label = "🟢 High SOC (>40 g/kg)"
         return soc_val, label
-    except Exception:
-        return 0.0, "—"
+    except Exception as exc:
+        logger.warning("SOC stats failed: %s", exc)
+        return None, "— not computed"
 
 
 @st.cache_data(show_spinner=False, ttl=86400)
@@ -811,7 +926,7 @@ def get_total_cropland_km2(district: str, sector: str = "All Sectors", cell: str
     area_dict = (
         ee.Image.pixelArea().divide(1e6)
         .updateMask(crop_mask)
-        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=100, maxPixels=1e9)
+        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=10, maxPixels=1e9, tileScale=4)
     )
     return round(
         float(ee.Number(area_dict.get("area", ee.Number(0))).getInfo() or 0.0), 1
@@ -834,7 +949,7 @@ def get_ndvi_timeseries(
         .map(_add_ndvi)
     )
 
-    ic = s2.filterDate(start_str, end_str)
+    ic = s2.filterDate(start_str, str(end + timedelta(days=1)))  # end-inclusive
     if ic.size().getInfo() == 0:
         return pd.DataFrame(), 0.0
 
@@ -856,12 +971,12 @@ def get_ndvi_timeseries(
     df["date"] = pd.to_datetime(df["date"])
     df = df.groupby("date")["NDVI"].mean().reset_index().sort_values("date").set_index("date")
 
-    baseline_ic = s2.filterDate("2019-01-01", "2024-12-31").filter(
+    baseline_ic = s2.filterDate("2019-01-01", "2025-01-01").filter(
         ee.Filter.Or(
             ee.Filter.calendarRange(3, 5, "month"),
             ee.Filter.calendarRange(10, 12, "month"),
         )
-    ) if wet else s2.filterDate("2019-01-01", "2024-12-31").filter(
+    ) if wet else s2.filterDate("2019-01-01", "2025-01-01").filter(
         ee.Filter.Or(
             ee.Filter.calendarRange(1, 2, "month"),
             ee.Filter.calendarRange(6, 9, "month"),
@@ -878,6 +993,167 @@ def get_ndvi_timeseries(
 
     df["Seasonal Baseline"] = baseline_mean
     return df, baseline_mean
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FIELD BOUNDARIES (Fields of the World, 1st Edition, CC BY 4.0)
+# ─────────────────────────────────────────────────────────────────────────────
+# Verified in STAC 2026-12-21: Rwanda partition
+#   https://data.source.coop/ftw/global-data/predictions/vectors/alpha/
+#     results-by-admin-conf/admin:country_code=RW/Rwanda.parquet
+#   4,145,473 predicted field polygons, 2024-2025, EPSG:4326, CC-BY-4.0.
+# The full partition is far too large to scan per Streamlit rerun, so the
+# app reads a pre-extracted local cache (ftw_fields_cache.geojson) built
+# once with scripts/prepare_ftw_cache.py. If the cache is absent the layer
+# shows a plain "not prepared yet" message instead of failing or guessing.
+# These are model-predicted field units, NOT cadastral/legal parcels.
+FTW_ATTRIBUTION = (
+    "Field boundaries: Fields of the World Global Data (1st Edition), "
+    "Taylor Geospatial Institute and Microsoft AI for Good Research Lab, "
+    "CC BY 4.0. Model predictions, not cadastral parcels."
+)
+_FTW_CACHE_PATH = os.path.join(os.path.dirname(__file__), "ftw_fields_cache.geojson")
+FTW_MAX_POLYGONS = 2000
+
+
+def _feature_bbox(feature: dict) -> tuple[float, float, float, float] | None:
+    coords: list = []
+
+    def _walk(obj):
+        if isinstance(obj, (list, tuple)):
+            if len(obj) == 2 and all(isinstance(v, (int, float)) for v in obj):
+                coords.append(obj)
+            else:
+                for item in obj:
+                    _walk(item)
+
+    _walk(feature.get("geometry", {}).get("coordinates", []))
+    if not coords:
+        return None
+    xs = [c[0] for c in coords]
+    ys = [c[1] for c in coords]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def load_ftw_fields(bbox: tuple[float, float, float, float]) -> tuple[list[dict], str]:
+    """Load FTW predicted fields overlapping bbox from the local cache.
+
+    Returns (features, message). Empty features + explanatory message when
+    the cache has not been prepared yet.
+    """
+    if not os.path.exists(_FTW_CACHE_PATH):
+        return [], (
+            "Field-boundary cache not prepared yet. Run "
+            "scripts/prepare_ftw_cache.py once (see README) to build "
+            "ftw_fields_cache.geojson from the FTW Rwanda GeoParquet."
+        )
+    try:
+        with open(_FTW_CACHE_PATH) as f:
+            data = json.load(f)
+    except Exception as exc:
+        return [], f"Field-boundary cache could not be read: {exc}"
+    features = data.get("features", []) if isinstance(data, dict) else []
+    minx, miny, maxx, maxy = bbox
+    selected = []
+    for feature in features:
+        fb = _feature_bbox(feature)
+        if fb is None:
+            continue
+        if fb[2] < minx or fb[0] > maxx or fb[3] < miny or fb[1] > maxy:
+            continue
+        selected.append(feature)
+        if len(selected) >= FTW_MAX_POLYGONS:
+            break
+    note = f"{len(selected)} predicted fields shown"
+    if len(selected) >= FTW_MAX_POLYGONS:
+        note += f" (capped at {FTW_MAX_POLYGONS}; zoom to a cell for fewer, clearer fields)"
+    return selected, note
+
+
+def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
+    inside = False
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i][0], ring[i][1]
+        x2, y2 = ring[(i + 1) % n][0], ring[(i + 1) % n][1]
+        if (y1 > lat) != (y2 > lat):
+            x_cross = x1 + (lat - y1) * (x2 - x1) / (y2 - y1)
+            if lon < x_cross:
+                inside = not inside
+    return inside
+
+
+def find_field_at(features: list[dict], lon: float, lat: float) -> dict | None:
+    """Smallest FTW polygon containing the clicked point, or None."""
+    best, best_area = None, None
+    for feature in features:
+        geom = feature.get("geometry", {})
+        polygons = []
+        if geom.get("type") == "Polygon":
+            polygons = [geom.get("coordinates", [])]
+        elif geom.get("type") == "MultiPolygon":
+            polygons = geom.get("coordinates", [])
+        for polygon in polygons:
+            if not polygon or not _point_in_ring(lon, lat, polygon[0]):
+                continue
+            if any(_point_in_ring(lon, lat, hole) for hole in polygon[1:]):
+                continue
+            props = feature.get("properties", {})
+            area = props.get("metrics:area") or props.get("area_m2") or float("inf")
+            if best_area is None or area < best_area:
+                best, best_area = feature, area
+    return best
+
+
+def parcel_confidence(clear_pixels: int | None) -> str:
+    if not clear_pixels or clear_pixels < 10:
+        return "⚠️ Too small / too cloudy for a firm verdict — indicative only"
+    if clear_pixels < 30:
+        return "🟡 Low confidence (few clear 10 m pixels; mixed edge pixels matter)"
+    return "🟢 Moderate confidence (still 10 m pixels; check edges/intercropping)"
+
+
+def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
+    """Parcel-level stress stats at native 10 m scale.
+
+    Returns area_ha, clear_pixels, median_z, mean_z, pct_stressed,
+    confidence. Values are None when no clear cropland pixels fall inside.
+    """
+    stressed = z_image.lt(SEVERE_STRESS_ZSCORE).rename("stressed")
+    combined = z_image.rename("z_score").addBands(stressed)
+    reducer = (
+        ee.Reducer.mean()
+        .combine(ee.Reducer.median(), sharedInputs=True)
+        .combine(ee.Reducer.count(), sharedInputs=True)
+    )
+    stats = combined.reduceRegion(
+        reducer=reducer, geometry=geom, scale=10,
+        maxPixels=1e8, tileScale=4,
+    ).getInfo() or {}
+    area_ha = geom.area(maxError=1).divide(10_000).getInfo()
+    clear = stats.get("z_score_count")
+    clear = int(clear) if clear is not None else None
+    stressed_mean = stats.get("stressed_mean")
+    return {
+        "area_ha": round(float(area_ha), 3) if area_ha is not None else None,
+        "clear_pixels": clear,
+        "median_z": stats.get("z_score_median"),
+        "mean_z": stats.get("z_score_mean"),
+        "pct_stressed": round(float(stressed_mean) * 100, 1) if stressed_mean is not None else None,
+        "confidence": parcel_confidence(clear),
+    }
+
+
+def _show_parcel_stats(title: str, stats: dict) -> None:
+    st.markdown(f"### {title}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Area", f"{stats['area_ha']} ha" if stats["area_ha"] is not None else "N/A")
+    c2.metric("Clear pixels (10 m)", stats["clear_pixels"] if stats["clear_pixels"] is not None else "N/A")
+    c3.metric("Median Z-score", f"{round(stats['median_z'], 2)} σ" if stats["median_z"] is not None else "N/A")
+    c4.metric("Pixels stressed", f"{stats['pct_stressed']}%" if stats["pct_stressed"] is not None else "N/A")
+    st.caption(stats["confidence"])
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # MAP LEGEND HTML
@@ -907,8 +1183,10 @@ NDVI_LEGEND_HTML = """
 def main() -> None:
     st.title("🌾 Agri-Scan Rwanda: Crop Health & Climate Intelligence")
     st.markdown(
-        "Real-time Earth Observation & Food Security Monitoring — "
-        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover"
+        "Seasonal Earth Observation & Food Security Monitoring — "
+        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover. "
+        "Sentinel-2 revisits about every 5 days; this is a seasonal "
+        "composite, not real-time."
     )
 
     if not init_earth_engine():
@@ -962,8 +1240,15 @@ def main() -> None:
     show_ndvi = st.sidebar.checkbox("Crop Vigor Z-Score Anomaly (Sentinel-2)", value=True)
     show_rain = st.sidebar.checkbox("Rainfall Anomaly % (CHIRPS)",    value=False)
     show_soc  = st.sidebar.checkbox("Soil Organic Carbon (SoilGrids)", value=False)
+    show_fields = st.sidebar.checkbox("Field boundaries (FTW predicted fields)", value=False)
+    if show_fields:
+        st.sidebar.caption(FTW_ATTRIBUTION)
 
-    roi, is_sector_mode = build_roi(district, sector, cell)
+    try:
+        roi, is_sector_mode = build_roi(district, sector, cell)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
     location_label = cell if (cell and cell != 'All Cells') else (sector if is_sector_mode else district)
     wet            = _is_wet_season(start_date, end_date)
     season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
@@ -974,8 +1259,17 @@ def main() -> None:
         stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
         rain_anomaly = compute_rain_anomaly(roi, start_date, end_date)
         soc_layer = get_soc_layer(roi)
-        rain_pct, rain_label = compute_rain_stats(roi, start_date, end_date) if show_rain else (0.0, "—")
-        soc_val, soc_label   = compute_soc_stats(roi) if show_soc else (0.0, "—")
+        # Always compute rain/SOC stats so evidence/CSV never show silent
+        # zeros for layers that were merely unchecked.
+        rain_pct, rain_label = compute_rain_stats(roi, start_date, end_date)
+        soc_val, soc_label   = compute_soc_stats(roi)
+
+    if ndvi_anomaly is None or n_images == 0:
+        st.warning(
+            "No Sentinel-2 scenes in the selected date range for this area "
+            "(scene cloud cover < 30%). Widen the date range; no stress "
+            "statistics are shown for an empty window."
+        )
 
     # UPI / Parcel Lookup
     map_center = [-1.9403, 29.8739]
@@ -983,14 +1277,28 @@ def main() -> None:
     parcel_data = None
     upi = upi_input.strip()
 
+    if upi and not supabase:
+        st.sidebar.warning(
+            "UPI lookup is not configured (Supabase secrets missing). "
+            "Draw a boundary or select a predicted field instead."
+        )
     if upi and supabase:
         try:
             resp = supabase.table("parcels").select("*").eq("upi", upi).execute()
             if resp.data:
                 parcel_data = resp.data[0]
-                map_center  = [parcel_data["latitude"], parcel_data["longitude"]]
-                zoom_level  = 18
-                st.sidebar.success(f"🎯 {parcel_data.get('village','')} ({parcel_data.get('sector','')})")
+                if parcel_data.get("latitude") is None or parcel_data.get("longitude") is None:
+                    st.sidebar.warning(f"UPI '{upi}' found but has no coordinates stored.")
+                    parcel_data = None
+                else:
+                    map_center  = [parcel_data["latitude"], parcel_data["longitude"]]
+                    zoom_level  = 18
+                    st.sidebar.success(f"🎯 {parcel_data.get('village','')} ({parcel_data.get('sector','')})")
+                    st.sidebar.caption(
+                        "UPI result is location only — no parcel geometry is "
+                        "stored yet. Draw the boundary or select a predicted "
+                        "field for parcel statistics."
+                    )
             else:
                 st.sidebar.warning(f"UPI '{upi}' not found.")
         except Exception as exc:
@@ -1044,7 +1352,7 @@ def main() -> None:
 
     kn1, kn2 = st.columns(2)
     kn1.metric("Data Confidence", confidence_label,
-               delta="Based on cloud-free Sentinel-2 scenes",
+               delta="Sentinel-2 scenes in window (scene cloud <30%, SCL pixel masking)",
                delta_color=confidence_color)
     kn2.metric("Vegetation Water (NDMI)", f"{round(ndmi_mean, 3):+.3f}",
                delta=ndmi_label,
@@ -1053,11 +1361,11 @@ def main() -> None:
     if show_rain or show_soc:
         kr1, kr2 = st.columns(2)
         if show_rain:
-            kr1.metric("Rainfall Anomaly", f"{rain_pct}%", delta=rain_label,
-                       delta_color="inverse" if rain_pct < -20 else ("off" if rain_pct < -10 else "normal"))
+            kr1.metric("Rainfall Anomaly", f"{rain_pct}%" if rain_pct is not None else "N/A", delta=rain_label,
+                       delta_color="inverse" if (rain_pct is not None and rain_pct < -20) else ("off" if (rain_pct is not None and rain_pct < -10) else "normal"))
         if show_soc:
-            kr2.metric("Soil Organic Carbon", f"{soc_val} g/kg", delta=soc_label,
-                       delta_color="inverse" if soc_val < 20 else ("off" if soc_val < 40 else "normal"))
+            kr2.metric("Soil Organic Carbon", f"{soc_val} g/kg" if soc_val is not None else "N/A", delta=soc_label,
+                       delta_color="inverse" if (soc_val is not None and soc_val < 20) else ("off" if (soc_val is not None and soc_val < 40) else "normal"))
 
     st.markdown("---")
 
@@ -1079,7 +1387,7 @@ def main() -> None:
                 "weight":      3,
                 "fillOpacity": 0.15,
             },
-            tooltip=f"{'Sector' if is_sector_mode else 'District'}: {location_label}",
+            tooltip=f"{('Cell' if cell else 'Sector') if is_sector_mode else 'District'}: {location_label}",
         ).add_to(fmap)
     except Exception as exc:
         logger.warning("ROI boundary error: %s", exc)
@@ -1100,6 +1408,51 @@ def main() -> None:
     if show_soc:
         add_ee_layer(fmap, soc_layer, {"min": 5, "max": 60, "palette": ["f5f5f5", "c7e9c0", "74c476", "238b45", "00441b"]}, "Soil Organic Carbon (g/kg)")
 
+    ftw_features: list[dict] = []
+    if show_fields:
+        if not is_sector_mode:
+            st.info(
+                "Field boundaries are shown at sector/cell level only — "
+                "a whole district contains far too many predicted fields "
+                "to draw usefully. Select a sector or cell."
+            )
+        else:
+            try:
+                bounds = roi.bounds(maxError=10).coordinates().getInfo()[0]
+                xs = [c[0] for c in bounds]
+                ys = [c[1] for c in bounds]
+                ftw_features, ftw_note = load_ftw_fields((min(xs), min(ys), max(xs), max(ys)))
+                st.caption(f"{ftw_note}. {FTW_ATTRIBUTION} Click a field to scan it.")
+                if ftw_features:
+                    folium.GeoJson(
+                        {"type": "FeatureCollection", "features": ftw_features},
+                        name="FTW predicted fields",
+                        style_function=lambda _: {
+                            "color": "#ffffff", "weight": 1,
+                            "fillColor": "#ffffff", "fillOpacity": 0.05,
+                        },
+                        tooltip=folium.GeoJsonTooltip(
+                            fields=["metrics:area", "confidence"],
+                            aliases=["Area (m²)", "FTW confidence"],
+                            localize=True,
+                        ) if all(
+                            "metrics:area" in f.get("properties", {})
+                            for f in ftw_features[:1]
+                        ) else None,
+                    ).add_to(fmap)
+            except Exception as exc:
+                st.warning(f"Field boundaries unavailable: {exc}")
+    selected_field = st.session_state.get("selected_field")
+    if selected_field:
+        folium.GeoJson(
+            selected_field,
+            name="Selected field",
+            style_function=lambda _: {
+                "color": "#ff0000", "weight": 3,
+                "fillColor": "#ff0000", "fillOpacity": 0.15,
+            },
+        ).add_to(fmap)
+
     folium.LayerControl(collapsed=False).add_to(fmap)
     fmap.get_root().html.add_child(folium.Element(NDVI_LEGEND_HTML))
 
@@ -1109,7 +1462,31 @@ def main() -> None:
         draw_options={"polyline": False, "rectangle": True, "polygon": True, "circle": False, "marker": True, "circlemarker": False},
     ).add_to(fmap)
 
-    map_data = st_folium(fmap, use_container_width=True, height=540, key="farm_map")
+    map_data = st_folium(
+        fmap, use_container_width=True, height=540, key="farm_map",
+        returned_objects=["last_active_drawing", "last_clicked"],
+    )
+
+    # Click-to-select an FTW predicted field
+    if show_fields and ftw_features and map_data and map_data.get("last_clicked"):
+        clicked = map_data["last_clicked"]
+        found = find_field_at(ftw_features, clicked["lng"], clicked["lat"])
+        if found is not None:
+            st.session_state["selected_field"] = found
+            selected_field = found
+    if selected_field and ndvi_anomaly is not None:
+        try:
+            field_geom = ee.Geometry(selected_field["geometry"])
+            _show_parcel_stats(
+                "🎯 Selected Field Analytics (FTW predicted field)",
+                compute_parcel_stats(ndvi_anomaly, field_geom),
+            )
+            st.caption(FTW_ATTRIBUTION)
+            if st.button("Clear selected field"):
+                st.session_state.pop("selected_field", None)
+                st.rerun()
+        except Exception as exc:
+            st.warning(f"Selected field metrics error: {exc}")
 
     # Location Details Section
     st.markdown("### 📍 Farm Location Details")
@@ -1119,7 +1496,7 @@ def main() -> None:
     lc3.metric("Village (Umudugudu)", village or "Not specified")
     lc4.metric("UPI Parcel ID", upi or "Draw on map")
 
-    # Plot analytics based on drawn geometry
+    # Plot analytics based on drawn geometry (same stats as selected field)
     plot_z_val: float | None = None
     if map_data and map_data.get("last_active_drawing"):
         drawing = map_data["last_active_drawing"]
@@ -1127,23 +1504,18 @@ def main() -> None:
             geom_type = drawing["geometry"]["type"]
             coords    = drawing["geometry"]["coordinates"]
             farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
-
             if ndvi_anomaly is not None:
-                plot_area_ha = farm_geom.area(maxError=1).divide(10_000).getInfo()
-                plot_stats   = ndvi_anomaly.reduceRegion(reducer=ee.Reducer.mean(), geometry=farm_geom, scale=10, maxPixels=1e8).getInfo()
-                plot_z_val   = plot_stats.get("z_score")
-
-                st.markdown("### 🎯 Specific Plot Analytics")
-                pc1, pc2, pc3 = st.columns(3)
-                pc1.metric("Plot Area", f"{round(plot_area_ha, 2)} ha")
-                pc2.metric("Z-Score Anomaly", f"{round(plot_z_val, 2)} σ" if plot_z_val is not None else "N/A")
-                if plot_z_val is not None:
-                    if plot_z_val < SEVERE_STRESS_ZSCORE:
-                        pc3.metric("Condition", "Severe Stress 🔴", delta="Action needed", delta_color="inverse")
-                    elif plot_z_val < -0.5:
-                        pc3.metric("Condition", "Mild Stress 🟡", delta="Monitor", delta_color="off")
-                    else:
-                        pc3.metric("Condition", "Healthy 🟢", delta="Good vigor")
+                stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
+                plot_z_val = stats["median_z"]
+                _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
+                if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
+                    st.warning(
+                        "No clear cropland pixels inside the drawn boundary "
+                        "in this date range — widen the dates or check the "
+                        "boundary covers cropland."
+                    )
+            else:
+                st.info("Drawn boundary received, but no stress image is available for this date range.")
         except Exception as exc:
             st.warning(f"Plot metrics error: {exc}")
 
@@ -1159,7 +1531,7 @@ def main() -> None:
                 ts_df, ts_baseline = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell)
 
             if ts_df.empty:
-                st.info("No cloud-free observations in the selected range.")
+                st.info("No Sentinel-2 observations in the selected range.")
             else:
                 st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
                 st.caption(f"Cropland NDVI · Baseline = {season_label} median 2019–2024 ({round(ts_baseline, 3)}).")
@@ -1173,7 +1545,7 @@ def main() -> None:
             st.markdown("**Evidence summary:**")
             ev = []
             if stress_pct > HIGH_ALERT_PCT:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ threshold (FAO: >15% = intervention)")
+                ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ threshold (app high-alert band: >15%; validate locally before acting)")
             elif stress_pct > MODERATE_ALERT_PCT:
                 ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ (moderate concern)")
             else:
@@ -1186,19 +1558,21 @@ def main() -> None:
             else:
                 ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — vegetation water content within normal range")
 
-            if rain_pct < -20:
-                ev.append(f"• **Rainfall:** {rain_pct}% below historical average — corroborates crop stress")
+            if rain_pct is None:
+                ev.append("• **Rainfall:** not computed for this window — do not treat as zero")
+            elif rain_pct < -20:
+                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — corroborates crop stress")
             elif rain_pct < -10:
-                ev.append(f"• **Rainfall:** {rain_pct}% below average — possible contributing factor")
+                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — possible contributing factor")
             else:
-                ev.append(f"• **Rainfall:** {rain_pct}% anomaly — rainfall not a primary stress driver")
+                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — rainfall not a primary stress driver")
 
             if n_images < 3:
-                ev.append(f"• **⚠️ Confidence:** Only {n_images} cloud-free image(s) — interpret with caution")
+                ev.append(f"• **⚠️ Confidence:** Only {n_images} Sentinel-2 scene(s) in window — interpret with caution")
             else:
-                ev.append(f"• **Confidence:** Based on {n_images} cloud-free Sentinel-2 scenes")
+                ev.append(f"• **Confidence:** Based on {n_images} Sentinel-2 scenes in window, SCL cloud/shadow pixels masked")
 
-            ev.append(f"• **Baseline:** {season_label} median NDVI 2019–2024 = {round(baseline_mean,3)}")
+            ev.append(f"• **Baseline:** {season_label} mean NDVI 2019–2024 = {round(baseline_mean,3)} (current window is a median; z-score uses baseline mean/std)")
             for e in ev:
                 st.markdown(e)
         if stress_pct > HIGH_ALERT_PCT:
@@ -1263,8 +1637,8 @@ def main() -> None:
         "Stressed %":            stress_pct,
         "Alert Level":           alert_label,
         "Baseline NDVI":         round(baseline_mean, 3),
-        "Rainfall Anomaly %":    rain_pct,
-        "SOC g/kg":              soc_val,
+        "Rainfall Anomaly %":    rain_pct if rain_pct is not None else "not computed",
+        "SOC g/kg":              soc_val if soc_val is not None else "not computed",
     }])
     st.sidebar.download_button(
         "⬇ Summary (CSV)",
@@ -1276,7 +1650,7 @@ def main() -> None:
     st.sidebar.markdown("---")
     st.sidebar.caption(
         "Agri-Scan Rwanda v4.0 · Nshuti Aimé · IUSS Pavia\n\n"
-        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover · geoBoundaries ADM3"
+        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover · FTW field boundaries (CC BY 4.0)"
     )
 
 
