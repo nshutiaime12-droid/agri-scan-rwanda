@@ -37,6 +37,7 @@ timed-out run keeps its progress and the next run continues.
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -63,6 +64,130 @@ VILLAGE_SERVICE_URL = (
     "https://services5.arcgis.com/deNm5epdmeZgcm16/ArcGIS/rest/services/"
     "Village_Boundary_2022/FeatureServer/3/query"
 )
+
+
+def normalize_place_name(value: str | None) -> str:
+    """Trim and collapse whitespace in a district/sector input."""
+    return " ".join(str(value or "").strip().split())
+
+
+def _place_key(value: str | None) -> str:
+    return normalize_place_name(value).casefold()
+
+
+def parse_target_inputs(district: str | None,
+                        sector: str | None) -> tuple[str, str]:
+    """Normalize district/sector inputs, splitting a combined district field.
+
+    Operators sometimes paste ``Bugesera/Gashora``, ``Bugesera|Gashora`` or
+    ``Bugesera, Gashora`` into the district box. When the sector box is
+    blank, treat that as district + sector rather than failing the run.
+    """
+    district_name = normalize_place_name(district)
+    sector_name = normalize_place_name(sector)
+    if district_name and not sector_name:
+        parts = re.split(r"\s*[/|,]\s*", district_name, maxsplit=1)
+        if len(parts) == 2 and all(parts):
+            district_name, sector_name = (normalize_place_name(parts[0]),
+                                          normalize_place_name(parts[1]))
+    return district_name, sector_name
+
+
+def select_targets(sector_cells: dict[str, list[str]],
+                   district: str | None = None,
+                   sector: str | None = None,
+                   all_targets: bool = False) -> list[tuple[str, str]]:
+    """Select canonical (district, sector) targets from boundary_index.
+
+    Matching is whitespace- and case-insensitive. A sector-only request is
+    resolved when that sector name exists in exactly one district; if it
+    exists in several districts, the error lists the candidates so the
+    operator can rerun with a district. Error messages show the received
+    district/sector values (not secrets) and close matches, without dumping
+    all 416 sectors.
+    """
+    entries = []
+    for key in sorted(sector_cells):
+        entry_district, entry_sector = key.split("|", 1)
+        entries.append((entry_district, entry_sector))
+    if all_targets:
+        return entries
+
+    district_name, sector_name = parse_target_inputs(district, sector)
+    district_key = _place_key(district_name)
+    sector_key = _place_key(sector_name)
+
+    if district_name and sector_name:
+        matches = [(d, s) for d, s in entries
+                   if _place_key(d) == district_key
+                   and _place_key(s) == sector_key]
+        if matches:
+            return matches
+    elif district_name:
+        matches = [(d, s) for d, s in entries
+                   if _place_key(d) == district_key]
+        if matches:
+            return matches
+    elif sector_name:
+        matches = [(d, s) for d, s in entries
+                   if _place_key(s) == sector_key]
+        if len(matches) == 1:
+            return matches
+        if len(matches) > 1:
+            candidates = ", ".join(sorted({d for d, _ in matches}))
+            raise SystemExit(
+                "Ambiguous sector in boundary_index.json for "
+                f"district={district!r}, sector={sector!r}: sector "
+                f"{matches[0][1]!r} exists in multiple districts "
+                f"({candidates}). Rerun with both district and sector.")
+
+    districts = sorted({d for d, _ in entries})
+    sectors = sorted({s for _, s in entries})
+    hints = []
+    canonical_district = next(
+        (d for d in districts if _place_key(d) == district_key), None)
+    if canonical_district and sector_name:
+        available = sorted(s for d, s in entries if d == canonical_district)
+        hints.append(
+            f"Available sectors in {canonical_district}: "
+            + ", ".join(available) + ".")
+        close_sectors = difflib.get_close_matches(
+            sector_name, available, n=5, cutoff=0.6)
+        if close_sectors:
+            hints.append("Close sector matches: "
+                         + ", ".join(close_sectors) + ".")
+    elif district_name:
+        close_districts = difflib.get_close_matches(
+            district_name, districts, n=5, cutoff=0.6)
+        if close_districts:
+            hints.append("Close district matches: "
+                         + ", ".join(close_districts) + ".")
+    if sector_name and not canonical_district:
+        close_sectors = difflib.get_close_matches(
+            sector_name, sectors, n=5, cutoff=0.6)
+        if close_sectors:
+            hints.append("Close sector matches: "
+                         + ", ".join(close_sectors) + ".")
+    hint_text = (" " + " ".join(hints)) if hints else ""
+    raise SystemExit(
+        "No matching district/sector in boundary_index.json for "
+        f"district={district!r}, sector={sector!r}.{hint_text}")
+
+
+def resolve_target_inputs(district: str | None, sector: str | None,
+                          environ: dict | None = None) -> tuple[str | None, str | None]:
+    """Fall back to GitHub Actions INPUT_* env vars for blank CLI inputs.
+
+    The already-installed workflow passes --all when the district box is
+    blank, even if the sector box is filled, but it also exposes the raw
+    inputs as INPUT_DISTRICT / INPUT_SECTOR. Reading those here makes a
+    sector-only manual run work without requiring operators to edit the
+    workflow file (which needs extra GitHub workflow permission).
+    """
+    env = os.environ if environ is None else environ
+    effective_district = district if normalize_place_name(district) else env.get("INPUT_DISTRICT")
+    effective_sector = sector if normalize_place_name(sector) else env.get("INPUT_SECTOR")
+    return effective_district, effective_sector
 
 
 def default_window(today: date | None = None) -> tuple[date, date]:
@@ -343,7 +468,9 @@ def main() -> int:
     ap.add_argument("--all", action="store_true",
                     help="all 416 sectors (resumable; long-running)")
     ap.add_argument("--district", help="only this district")
-    ap.add_argument("--sector", help="only this sector (needs --district)")
+    ap.add_argument("--sector",
+                    help="only this sector (district optional if the "
+                         "sector name is unique)")
     ap.add_argument("--villages", action="store_true",
                     help="also precompute village entries for selected cells")
     ap.add_argument("--start", help="window start YYYY-MM-DD (default: app default)")
@@ -358,10 +485,12 @@ def main() -> int:
                     help="path to EE service-account JSON key (never commit it)")
     args = ap.parse_args()
 
-    if not (args.all or args.district):
-        ap.error("choose --all, --district NAME, or --district NAME --sector NAME")
-    if args.sector and not args.district:
-        ap.error("--sector needs --district")
+    district_input, sector_input = resolve_target_inputs(
+        args.district, args.sector)
+    if not (args.all or normalize_place_name(district_input)
+            or normalize_place_name(sector_input)):
+        ap.error("choose --all, --district NAME, --sector NAME, or "
+                 "--district NAME --sector NAME")
 
     start, end = default_window()
     if args.start:
@@ -374,16 +503,13 @@ def main() -> int:
     cell_geoms = json.loads((ROOT / "rwanda_cells.json").read_text())
     sector_cells: dict[str, list[str]] = index["sector_cells"]
 
-    targets = []
-    for key in sorted(sector_cells):
-        district, sector = key.split("|", 1)
-        if args.district and district.lower() != args.district.lower():
-            continue
-        if args.sector and sector.lower() != args.sector.lower():
-            continue
-        targets.append((district, sector))
-    if not targets:
-        raise SystemExit("No matching district/sector in boundary_index.json")
+    targets = select_targets(
+        sector_cells,
+        district=district_input,
+        sector=sector_input,
+        all_targets=bool(args.all
+                         and not normalize_place_name(district_input)
+                         and not normalize_place_name(sector_input)))
     print(f"{len(targets)} sector(s) targeted", flush=True)
 
     output = Path(args.output)
