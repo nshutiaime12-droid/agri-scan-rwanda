@@ -862,10 +862,12 @@ def get_ndvi_timeseries(
 # blank and no explicit open licence is published, so the dataset is NOT
 # bulk-downloaded or redistributed in this repo: the app queries only the
 # selected village/cell at runtime (capped, cached 24 h), with attribution,
-# while written pilot permission is requested from NLA. If the service is
-# unreachable the app says so plainly and drawn-plot analytics still work;
-# there is no silent fallback to predicted fields (removed from the UI at
-# the owner's request; ftw_fields_cache.geojson remains in the repo dormant).
+# while written pilot permission is requested from NLA. LAIS is the primary
+# (and only checkbox) parcel layer. Only if LAIS times out, errors, or
+# returns no parcels does the app fall back to Fields of the World (FTW)
+# predicted fields from the local pilot cache, clearly labelled as a
+# backup and NOT cadastral parcels. Outside cache coverage it says so
+# plainly and drawn-plot analytics still work.
 LAIS_ATTRIBUTION = (
     "Parcel boundaries: NLA LAIS via geodata.rw — pilot use, "
     "permission requested."
@@ -886,6 +888,17 @@ LAIS_LAYER_IDS = {
     "Rutsiro": 28, "Rwamagana": 29,
 }
 LAIS_MAX_PARCELS = 2000  # respectful cap: 2 pages x maxRecordCount 1000
+LAIS_TIMEOUT_S = 15  # per page; shorter than 30 s so a dead service fails
+# fast and the FTW backup (below) appears without a long frozen spinner.
+FTW_ATTRIBUTION = (
+    "Backup field boundaries: Fields of the World Global Data "
+    "(1st Edition), Taylor Geospatial Institute and Microsoft AI for "
+    "Good Research Lab, CC BY 4.0. Model predictions, not cadastral "
+    "parcels."
+)
+_FTW_CACHE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "ftw_fields_cache.geojson")
+FTW_MAX_POLYGONS = 2000
 _LAIS_SAFE_FIELDS = ("upi", "district", "sector", "cell", "village", "size")
 
 
@@ -893,7 +906,7 @@ def _lais_query(layer_id: int, params: dict) -> dict:
     url = f"{LAIS_SERVICE_URL}/{layer_id}/query?" + urllib.parse.urlencode(params)
     request = urllib.request.Request(
         url, headers={"User-Agent": "AgriScan-Rwanda-pilot/1.0"})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=LAIS_TIMEOUT_S) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -912,7 +925,9 @@ def _sanitize_lais_feature(feature: dict) -> dict | None:
             "properties": clean}
 
 
-@st.cache_data(show_spinner=False, ttl=86400)
+_LAIS_PARCEL_CACHE: dict = {}
+
+
 def fetch_lais_parcels(district: str, sector: str, cell: str,
                        village: str,
                        bbox: tuple[float, float, float, float]
@@ -921,9 +936,29 @@ def fetch_lais_parcels(district: str, sector: str, cell: str,
 
     Attribute filter (sector/cell[/village]) plus the ROI envelope, paged
     at the service maxRecordCount (1000) up to LAIS_MAX_PARCELS. Returns
-    (features, message); on failure ([], reason) so the UI can degrade
-    visibly while drawn-plot analytics keep working.
+    (features, message); on failure ([], reason) so the UI can show the
+    labelled FTW backup / degrade visibly. Successes are cached 24 h;
+    failures only 5 min, so a recovered LAIS service is picked up quickly
+    instead of a timeout being cached all day.
     """
+    cache_key = (district, sector, cell, village, bbox)
+    cached = _LAIS_PARCEL_CACHE.get(cache_key)
+    if cached is not None:
+        expires_at, cached_result = cached
+        if time.time() < expires_at:
+            return cached_result
+    result = _fetch_lais_parcels_uncached(district, sector, cell, village, bbox)
+    ttl = 86400 if result[0] else 300
+    if len(_LAIS_PARCEL_CACHE) >= 64:
+        _LAIS_PARCEL_CACHE.clear()
+    _LAIS_PARCEL_CACHE[cache_key] = (time.time() + ttl, result)
+    return result
+
+
+def _fetch_lais_parcels_uncached(district: str, sector: str, cell: str,
+                                 village: str,
+                                 bbox: tuple[float, float, float, float]
+                                 ) -> tuple[list[dict], str]:
     layer_id = LAIS_LAYER_IDS.get(district)
     if layer_id is None:
         return [], f"No LAIS parcel layer mapped for district {district}."
@@ -1016,6 +1051,74 @@ def _feature_bbox(feature: dict) -> tuple[float, float, float, float] | None:
     xs = [c[0] for c in coords]
     ys = [c[1] for c in coords]
     return min(xs), min(ys), max(xs), max(ys)
+
+
+@st.cache_resource(show_spinner=False)
+def _load_ftw_backup_cache() -> tuple[list[dict], str]:
+    """Parse the FTW pilot cache once per process.
+
+    Returns (features, coverage_label). Each feature's properties are
+    normalised to source/id/area_m2/confidence and its bbox precomputed
+    in properties["_bbox"] (stripped before display). Empty list when the
+    cache file is absent/unreadable.
+    """
+    if not os.path.exists(_FTW_CACHE_PATH):
+        return [], "no FTW backup cache in this deployment"
+    try:
+        with open(_FTW_CACHE_PATH) as f:
+            data = json.load(f)
+    except Exception as exc:
+        logger.warning("FTW backup cache unreadable: %s", exc)
+        return [], "FTW backup cache could not be read"
+    pilot = data.get("pilot", {}) if isinstance(data, dict) else {}
+    coverage = "FTW pilot cache"
+    if pilot.get("sector") and pilot.get("district"):
+        coverage = (f"FTW pilot cache ({pilot['sector']} sector, "
+                    f"{pilot['district']} district)")
+    features = []
+    for feature in (data.get("features", []) if isinstance(data, dict) else []):
+        if not feature.get("geometry"):
+            continue
+        fb = _feature_bbox(feature)
+        if fb is None:
+            continue
+        props = feature.get("properties", {}) or {}
+        features.append({
+            "type": "Feature",
+            "geometry": feature["geometry"],
+            "properties": {
+                "source": "ftw_backup",
+                "id": props.get("id"),
+                "area_m2": props.get("metrics:area"),
+                "confidence": props.get("confidence"),
+                "_bbox": fb,
+            },
+        })
+    return features, coverage
+
+
+def load_ftw_backup_fields(
+        bbox: tuple[float, float, float, float]) -> tuple[list[dict], str]:
+    """FTW predicted fields overlapping bbox, for LAIS-outage backup only.
+
+    Returns (features, coverage_label); empty features means the selected
+    area is outside the pilot cache coverage.
+    """
+    cached, coverage = _load_ftw_backup_cache()
+    minx, miny, maxx, maxy = bbox
+    selected = []
+    for feature in cached:
+        fb = feature["properties"]["_bbox"]
+        if fb[2] < minx or fb[0] > maxx or fb[3] < miny or fb[1] > maxy:
+            continue
+        clean = {"type": "Feature", "geometry": feature["geometry"],
+                 "properties": {k: v for k, v in
+                                feature["properties"].items()
+                                if k != "_bbox"}}
+        selected.append(clean)
+        if len(selected) >= FTW_MAX_POLYGONS:
+            break
+    return selected, coverage
 
 
 def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
@@ -1504,7 +1607,10 @@ def main() -> None:
     show_soc  = st.sidebar.checkbox("Soil Organic Carbon (SoilGrids)", value=False)
     show_parcels = st.sidebar.checkbox("Parcel boundaries (LAIS cadastral parcels)", value=False)
     if show_parcels:
-        st.sidebar.caption(LAIS_ATTRIBUTION)
+        st.sidebar.caption(
+            LAIS_ATTRIBUTION + " If LAIS is unreachable, predicted FTW "
+            "fields are shown as a labelled backup where cached "
+            "(Gashora pilot).")
 
     try:
         roi, is_sector_mode = build_roi(district, sector, cell, village_id)
@@ -1718,11 +1824,12 @@ def main() -> None:
     if show_soc:
         add_ee_layer(fmap, soc_layer, {"min": 5, "max": 60, "palette": ["f5f5f5", "c7e9c0", "74c476", "238b45", "00441b"]}, "Soil Organic Carbon (g/kg)")
 
-    lais_features: list[dict] = []
+    parcel_features: list[dict] = []
+    parcel_source: str | None = None  # "lais" | "ftw_backup"
     if show_parcels:
         if not cell:
             st.info(
-                "LAIS parcel boundaries are shown at cell/village level "
+                "Parcel boundaries are shown at cell/village level "
                 "only — a whole sector/district contains far too many "
                 "parcels to draw usefully. Select a cell (and village)."
             )
@@ -1731,10 +1838,11 @@ def main() -> None:
                 _fb = _feature_bbox({"geometry": roi_geojson}) if roi_geojson else None
                 if _fb is None:
                     raise ValueError("ROI bounds unavailable")
+                _bbox = tuple(round(v, 4) for v in _fb)
                 lais_features, lais_note = fetch_lais_parcels(
-                    district, sector, cell, village or "",
-                    tuple(round(v, 4) for v in _fb))
+                    district, sector, cell, village or "", _bbox)
                 if lais_features:
+                    parcel_features, parcel_source = lais_features, "lais"
                     st.caption(f"{lais_note}. {LAIS_ATTRIBUTION} "
                                "Click a parcel to scan it.")
                     folium.GeoJson(
@@ -1752,16 +1860,49 @@ def main() -> None:
                         ),
                     ).add_to(fmap)
                 else:
-                    st.warning(f"{lais_note} {LAIS_ATTRIBUTION}")
+                    # LAIS timeout/error/empty -> labelled FTW backup only.
+                    ftw_features, ftw_coverage = load_ftw_backup_fields(_bbox)
+                    if ftw_features:
+                        parcel_features = ftw_features
+                        parcel_source = "ftw_backup"
+                        st.warning(
+                            "LAIS unreachable — showing predicted fields "
+                            "(FTW) as backup, not cadastral parcels. "
+                            f"({lais_note}) {len(ftw_features)} predicted "
+                            f"fields from the {ftw_coverage}. "
+                            f"{FTW_ATTRIBUTION} Click a field to scan it.")
+                        folium.GeoJson(
+                            {"type": "FeatureCollection",
+                             "features": ftw_features},
+                            name="Predicted fields (FTW backup)",
+                            show=True,
+                            style_function=lambda _: {
+                                "color": "#111111", "weight": 2,
+                                "dashArray": "4",
+                                "fillColor": "#111111", "fillOpacity": 0,
+                            },
+                            tooltip=folium.GeoJsonTooltip(
+                                fields=["area_m2", "confidence"],
+                                aliases=["Predicted area (m²)",
+                                         "FTW confidence"],
+                                localize=True,
+                            ),
+                        ).add_to(fmap)
+                    else:
+                        st.warning(
+                            f"{lais_note} No FTW backup coverage for this "
+                            f"area ({ftw_coverage} only) — draw a plot "
+                            f"boundary to scan an area meanwhile. "
+                            f"{LAIS_ATTRIBUTION}")
             except Exception as exc:
                 st.warning(
-                    f"LAIS parcel boundaries unavailable: {exc}. "
+                    f"Parcel boundaries unavailable: {exc}. "
                     "Draw a plot boundary to scan an area meanwhile.")
     selected_field = st.session_state.get("selected_field")
     if selected_field:
         folium.GeoJson(
             selected_field,
-            name="Selected LAIS parcel",
+            name="Selected parcel/field",
             style_function=lambda _: {
                 "color": "#ff0000", "weight": 3,
                 "fillColor": "#ff0000", "fillOpacity": 0.15,
@@ -1789,10 +1930,10 @@ def main() -> None:
         if map_data.get("zoom"):
             st.session_state["map_zoom"] = map_data["zoom"]
 
-    # Click-to-select an LAIS parcel
-    if show_parcels and lais_features and map_data and map_data.get("last_clicked"):
+    # Click-to-select a parcel (LAIS) or backup predicted field (FTW)
+    if show_parcels and parcel_features and map_data and map_data.get("last_clicked"):
         clicked = map_data["last_clicked"]
-        found = find_field_at(lais_features, clicked["lng"], clicked["lat"])
+        found = find_field_at(parcel_features, clicked["lng"], clicked["lat"])
         if found is not None:
             st.session_state["selected_field"] = found
             selected_field = found
@@ -1803,14 +1944,27 @@ def main() -> None:
             _props = selected_field.get("properties", {})
             _parcel_stats["upi"] = _props.get("upi")
             st.session_state["last_parcel_stats"] = _parcel_stats
-            _show_parcel_stats(
-                f"🎯 Selected Parcel Analytics (LAIS UPI {_props.get('upi') or '—'})",
-                _parcel_stats,
-            )
-            st.caption(
-                f"{_props.get('village') or ''} · {_props.get('cell') or ''} · "
-                f"{_props.get('sector') or ''} · LAIS size {_props.get('size')}. "
-                f"{LAIS_ATTRIBUTION}")
+            if _props.get("source") == "ftw_backup":
+                _show_parcel_stats(
+                    "🎯 Selected Field Analytics (FTW predicted field — "
+                    "backup, not a cadastral parcel)",
+                    _parcel_stats,
+                )
+                _conf = _props.get("confidence")
+                st.caption(
+                    "Predicted field shown because LAIS was unreachable. "
+                    + (f"FTW confidence {round(float(_conf), 1)}. "
+                       if _conf is not None else "")
+                    + FTW_ATTRIBUTION)
+            else:
+                _show_parcel_stats(
+                    f"🎯 Selected Parcel Analytics (LAIS UPI {_props.get('upi') or '—'})",
+                    _parcel_stats,
+                )
+                st.caption(
+                    f"{_props.get('village') or ''} · {_props.get('cell') or ''} · "
+                    f"{_props.get('sector') or ''} · LAIS size {_props.get('size')}. "
+                    f"{LAIS_ATTRIBUTION}")
             if st.button("Clear selected parcel"):
                 st.session_state.pop("selected_field", None)
                 st.rerun()
@@ -2004,7 +2158,7 @@ def main() -> None:
     st.sidebar.markdown("---")
     st.sidebar.caption(
         "Agri-Scan Rwanda v4.0 · Nshuti Aimé · IUSS Pavia\n\n"
-        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover · LAIS parcel boundaries via geodata.rw (pilot, permission requested)"
+        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover · LAIS parcel boundaries via geodata.rw (pilot, permission requested) · FTW predicted-field backup (CC BY 4.0)"
     )
 
 

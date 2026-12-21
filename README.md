@@ -45,11 +45,15 @@ runtime (attribute + envelope filter, paged at maxRecordCount 1000,
 capped at 2,000 parcels, cached 24 h) with attribution "Parcel
 boundaries: NLA LAIS via geodata.rw — pilot use, permission requested",
 while written pilot permission is requested from NLA. UPI search queries
-the selected district layer and selects the parcel geometry. If LAIS is
-unreachable the app says so plainly and drawn-plot scanning still works;
-there is no silent fallback to predicted fields. The former Fields of
-the World predicted-field layer was removed from the UI at the owner's
-request; `ftw_fields_cache.geojson` remains in the repo dormant.
+the selected district layer and selects the parcel geometry. LAIS is the
+primary (and only checkbox) parcel layer. Only if LAIS times out (15 s
+per page), errors, or returns no parcels does the app show Fields of the
+World predicted fields from `ftw_fields_cache.geojson` (Gashora pilot,
+CC BY 4.0) as a clearly labelled backup — "LAIS unreachable — showing
+predicted fields (FTW) as backup, not cadastral parcels". There is no
+separate FTW checkbox. Outside the pilot cache coverage the app says so
+plainly and drawn-plot scanning still works. LAIS successes are cached
+24 h; failures only 5 min so recovery is picked up quickly.
 
 Note: on 2026-12-21 the LAIS query endpoint returned HTTP 500 for all
 query variants tested while layer metadata responded normally, so live
