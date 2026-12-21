@@ -3,6 +3,7 @@ import json
 import logging
 import urllib.parse
 import urllib.request
+import time
 from functools import lru_cache
 from datetime import date, timedelta
 
@@ -299,8 +300,12 @@ def build_roi(district: str, sector: str, cell: str | None = None,
     def _intersect(candidate_geojson, label: str) -> ee.Geometry:
         candidate = ee.Geometry(candidate_geojson)
         roi = district_geom.intersection(candidate, maxError=10)
-        area = roi.area(maxError=100).getInfo()
-        cand_area = candidate.area(maxError=100).getInfo()
+        # One batched getInfo instead of two sequential round-trips.
+        areas = ee.Dictionary({
+            "area": roi.area(maxError=100),
+            "cand_area": candidate.area(maxError=100),
+        }).getInfo() or {}
+        area, cand_area = areas.get("area"), areas.get("cand_area")
         if not area or area <= 0 or (cand_area and area < 0.01 * cand_area):
             raise ValueError(
                 f"Boundary for {label} does not overlap {district} district. "
@@ -398,10 +403,27 @@ def _add_ndvi(img: ee.Image) -> ee.Image:
     ndmi = img.normalizedDifference(["B8", "B11"]).rename("NDMI")
     return img.addBands([ndvi, ndmi])
 
+def _summary_scale(sector: str, cell: str | None,
+                   village_id: str | None = None) -> int:
+    """Balanced summary-area scale (m), labelled in the UI caption.
+
+    District 30 m / sector 20 m / cell & village 10 m. Stressed and
+    total cropland always use the SAME scale so their ratio stays
+    consistent; stress definition (z < -1) is unchanged. A district at
+    10 m is ~9x the pixels of 30 m for a summary number.
+    """
+    if cell or village_id:
+        return 10
+    if sector and sector != "All Sectors":
+        return 20
+    return 30
+
+
 def compute_ndvi_anomaly(
     roi: ee.Geometry,
     start: date,
     end: date,
+    scale: int = 10,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
     Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean, rain_pct_mean, n_images)
@@ -414,10 +436,7 @@ def compute_ndvi_anomaly(
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", MAX_CLOUD_PCT))
     )
 
-    total_count = s2.size().getInfo()
-    if total_count == 0:
-        return None, 0.0, 0.0, 0.0, 0.0, 0
-
+    # No separate total-count getInfo: n_images below covers emptiness.
     # NOTE: no ROI-dependent water mask. The previous mask came from
     # s2.first() (an arbitrary earliest scene per ROI), so district and
     # sector computations masked different pixels and stressed area was
@@ -457,9 +476,6 @@ def compute_ndvi_anomaly(
     baseline_stats = mean_img.select("NDVI").reduceRegion(
         reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8,
     )
-    baseline_mean = float(
-        ee.Number(baseline_stats.get("NDVI", ee.Number(0))).getInfo() or 0.0
-    )
 
     # Current NDVI and NDMI medians
     # Mask per-image BEFORE compositing. A median/mean composite loses its
@@ -481,20 +497,73 @@ def compute_ndvi_anomaly(
     ndmi_stats = ndmi_anomaly_img.reduceRegion(  # already cropland-masked via inputs
         reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8
     )
-    ndmi_mean = float(ee.Number(ndmi_stats.get("NDMI", ee.Number(0))).getInfo() or 0.0)
 
     # Stressed area
     stress_mask = z_score.lt(SEVERE_STRESS_ZSCORE)
     area_dict   = (
         ee.Image.pixelArea().divide(1e6)
         .updateMask(stress_mask)
-        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=10, maxPixels=1e9, tileScale=4)
+        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=scale, maxPixels=1e9, tileScale=4)
     )
-    stress_km2 = round(
-        float(ee.Number(area_dict.get("area", ee.Number(0))).getInfo() or 0.0), 1
-    )
+    # One batched getInfo for all three summary reductions (was three
+    # sequential round-trips, each forcing its own EE computation).
+    batched = ee.Dictionary({
+        "baseline": baseline_stats.get("NDVI"),
+        "ndmi": ndmi_stats.get("NDMI"),
+        "stress": area_dict.get("area"),
+    }).getInfo() or {}
+    baseline_mean = float(batched.get("baseline") or 0.0)
+    ndmi_mean = float(batched.get("ndmi") or 0.0)
+    stress_km2 = round(float(batched.get("stress") or 0.0), 1)
 
     return z_score, stress_km2, baseline_mean, ndmi_mean, 0.0, n_images
+
+@st.cache_resource(show_spinner=False)
+def _summary_cache() -> dict:
+    """Process-wide summary cache (cache_resource: holds live EE image
+    objects, which cache_data cannot pickle reliably)."""
+    return {}
+
+
+def get_anomaly_summary(
+    district: str, sector: str, cell: str | None, village_id: str | None,
+    start_str: str, end_str: str,
+    version: str = "v1-balanced-caching",
+) -> dict:
+    """Cached anomaly summary keyed by full location + dates + version.
+
+    The 2019-2024 baseline graph is the expensive part and was rebuilt
+    (with fresh getInfo calls) on every Streamlit rerun -- every map
+    click. Now identical location/date selections reuse the summary
+    and the z-score image object. Key includes village_id and both
+    dates, so no stale mixing across villages or windows. Entries
+    expire after 6 hours (new Sentinel-2 scenes arrive ~5-daily).
+    """
+    key = (district, sector, cell, village_id, start_str, end_str, version)
+    cache = _summary_cache()
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < 21600:
+        return hit[1]
+    roi, _ = build_roi(district, sector, cell, village_id)
+    start, end = date.fromisoformat(start_str), date.fromisoformat(end_str)
+    scale = _summary_scale(sector, cell, village_id)
+    z_img, stress_km2, baseline_mean, ndmi_mean, _, n_images = (
+        compute_ndvi_anomaly(roi, start, end, scale=scale)
+    )
+    result = {
+        "z_image": z_img,
+        "stress_km2": stress_km2,
+        "baseline_mean": baseline_mean,
+        "ndmi_mean": ndmi_mean,
+        "n_images": n_images,
+        "scale": scale,
+    }
+    if len(cache) > 64:  # bound memory: drop oldest entries
+        for old_key in sorted(cache, key=lambda k: cache[k][0])[:32]:
+            cache.pop(old_key, None)
+    cache[key] = (time.time(), result)
+    return result
+
 
 def _rain_anomaly_image(roi: ee.Geometry, start: date, end: date) -> ee.Image:
     """CHIRPS rainfall anomaly % for [start, end] (inclusive) versus the
@@ -608,15 +677,34 @@ def compute_soc_stats(roi: ee.Geometry) -> tuple[float | None, str]:
         return None, "— not computed"
 
 
+@st.cache_data(show_spinner=False, ttl=21600)
+def get_rain_stats(district: str, sector: str, cell: str | None,
+                   village_id: str | None, start_str: str, end_str: str,
+                   version: str = "v1-balanced-caching"):
+    roi, _ = build_roi(district, sector, cell, village_id)
+    return compute_rain_stats(
+        roi, date.fromisoformat(start_str), date.fromisoformat(end_str))
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def get_soc_stats(district: str, sector: str, cell: str | None,
+                  village_id: str | None,
+                  version: str = "v1-balanced-caching"):
+    roi, _ = build_roi(district, sector, cell, village_id)
+    return compute_soc_stats(roi)
+
+
 @st.cache_data(show_spinner=False, ttl=86400)
 def get_total_cropland_km2(district: str, sector: str = "All Sectors", cell: str | None = None,
-                           village_id: str | None = None) -> float:
+                           village_id: str | None = None,
+                           version: str = "v2-adaptive-scale") -> float:
     roi, _ = build_roi(district, sector, cell, village_id)
+    scale = _summary_scale(sector, cell, village_id)  # same as stressed
     crop_mask = _get_cropland_mask(roi)
     area_dict = (
         ee.Image.pixelArea().divide(1e6)
         .updateMask(crop_mask)
-        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=10, maxPixels=1e9, tileScale=4)
+        .reduceRegion(reducer=ee.Reducer.sum(), geometry=roi, scale=scale, maxPixels=1e9, tileScale=4)
     )
     return round(
         float(ee.Number(area_dict.get("area", ee.Number(0))).getInfo() or 0.0), 1
@@ -661,7 +749,7 @@ def get_ndvi_timeseries(
     district: str, sector: str, start_str: str, end_str: str,
     cell: str | None = None,
     village_id: str | None = None,
-    version: str = "v3-mask-before-composite",
+    version: str = "v4-empty-week-safe",
 ) -> tuple[pd.DataFrame, float, str]:
     """Cropland NDVI time series as bounded weekly median composites.
 
@@ -697,20 +785,28 @@ def get_ndvi_timeseries(
         w_start, w_end, label = window
         composite = (
             s2.filterDate(str(w_start), str(w_end))
-            .select("NDVI").median()
+            .select("NDVI").median().rename("NDVI")
         )
         mean_val = composite.reduceRegion(
             reducer=ee.Reducer.mean(), geometry=roi, scale=scale,
             maxPixels=1e8, tileScale=4,
         )
+        # Empty week (no scenes / no clear cropland pixels, common for
+        # a small village ROI): median of an empty collection has NO
+        # NDVI band, so reduceRegion returns a dictionary without the
+        # key and .get("NDVI") raised "Dictionary does not contain
+        # key: NDVI" (user-reported). Default sentinel -999 marks the
+        # week as skipped instead of erroring the whole graph.
         return ee.Feature(None, {
-            "date": str(label), "NDVI": mean_val.get("NDVI"),
+            "date": str(label), "NDVI": mean_val.get("NDVI", -999),
         })
 
     windows = _weekly_windows(start, end)
     fc = ee.FeatureCollection([window_feature(w) for w in windows])
-    fc = fc.filter(ee.Filter.notNull(["NDVI"]))
-    records = [f["properties"] for f in fc.getInfo()["features"]]
+    all_records = [f["properties"] for f in fc.getInfo()["features"]]
+    records = [r for r in all_records
+               if r.get("NDVI") is not None and r["NDVI"] > -900]
+    skipped = len(all_records) - len(records)
     if not records:
         return pd.DataFrame(), 0.0, (
             "No clear cropland NDVI observations in this date range "
@@ -740,11 +836,17 @@ def get_ndvi_timeseries(
             maxPixels=1e8, tileScale=4,
         )
     )
-    baseline_mean = float(
-        ee.Number(baseline_stats.get("NDVI", ee.Number(0))).getInfo() or 0.0
-    )
+    # Same empty-band guard for the baseline reduction.
+    baseline_val = baseline_stats.get("NDVI", -999).getInfo()
+    baseline_mean = float(baseline_val) if (
+        baseline_val is not None and baseline_val > -900) else 0.0
     df["Seasonal Baseline"] = baseline_mean
-    return df, baseline_mean, ""
+    note = (
+        f"{skipped} week(s) had no clear cropland pixels and were "
+        f"skipped (small area / cloud); remaining points shown."
+        if skipped else ""
+    )
+    return df, baseline_mean, note
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -787,6 +889,20 @@ def _feature_bbox(feature: dict) -> tuple[float, float, float, float] | None:
     return min(xs), min(ys), max(xs), max(ys)
 
 
+@st.cache_resource(show_spinner=False)
+def _ftw_feature_index() -> list:
+    """Parse the FTW cache file ONCE per server process (cache_resource),
+    with per-feature bboxes precomputed. Previously the ~4 MB GeoJSON
+    was re-read/re-parsed and every feature bbox recomputed whenever
+    the bbox cache key changed."""
+    if not os.path.exists(_FTW_CACHE_PATH):
+        return []
+    with open(_FTW_CACHE_PATH) as f:
+        data = json.load(f)
+    features = data.get("features", []) if isinstance(data, dict) else []
+    return [(feat, _feature_bbox(feat)) for feat in features]
+
+
 @st.cache_data(show_spinner=False, ttl=86400)
 def load_ftw_fields(bbox: tuple[float, float, float, float]) -> tuple[list[dict], str]:
     """Load FTW predicted fields overlapping bbox from the local cache.
@@ -801,15 +917,12 @@ def load_ftw_fields(bbox: tuple[float, float, float, float]) -> tuple[list[dict]
             "ftw_fields_cache.geojson from the FTW Rwanda GeoParquet."
         )
     try:
-        with open(_FTW_CACHE_PATH) as f:
-            data = json.load(f)
+        indexed = _ftw_feature_index()
     except Exception as exc:
         return [], f"Field-boundary cache could not be read: {exc}"
-    features = data.get("features", []) if isinstance(data, dict) else []
     minx, miny, maxx, maxy = bbox
     selected = []
-    for feature in features:
-        fb = _feature_bbox(feature)
+    for feature, fb in indexed:
         if fb is None:
             continue
         if fb[2] < minx or fb[0] > maxx or fb[3] < miny or fb[1] > maxy:
@@ -882,8 +995,12 @@ def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
     stats = combined.reduceRegion(
         reducer=reducer, geometry=geom, scale=10,
         maxPixels=1e8, tileScale=4,
-    ).getInfo() or {}
-    area_ha = geom.area(maxError=1).divide(10_000).getInfo()
+    )
+    batched = ee.Dictionary({
+        "stats": stats, "area_ha": geom.area(maxError=1).divide(10_000),
+    }).getInfo() or {}
+    stats = batched.get("stats") or {}
+    area_ha = batched.get("area_ha")
     clear = stats.get("z_score_count")
     clear = int(clear) if clear is not None else None
     stressed_mean = stats.get("stressed_mean")
@@ -1034,16 +1151,42 @@ def main() -> None:
     wet            = _is_wet_season(start_date, end_date)
     season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
 
+    _t0 = time.perf_counter()
     with st.spinner("Computing geospatial indicators..."):
-        ndvi_anomaly, stress_km2, baseline_mean, ndmi_mean, _, n_images = compute_ndvi_anomaly(roi, start_date, end_date)
+        # Cached summary: identical location+dates reuse baseline/stats
+        # instead of recomputing on every rerun (map clicks included).
+        summary = get_anomaly_summary(
+            district, sector, cell, village_id,
+            str(start_date), str(end_date))
+        ndvi_anomaly = summary["z_image"]
+        stress_km2 = summary["stress_km2"]
+        baseline_mean = summary["baseline_mean"]
+        ndmi_mean = summary["ndmi_mean"]
+        n_images = summary["n_images"]
+        summary_scale = summary["scale"]
         total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
         stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
-        rain_anomaly = compute_rain_anomaly(roi, start_date, end_date)
-        soc_layer = get_soc_layer(roi)
-        # Always compute rain/SOC stats so evidence/CSV never show silent
-        # zeros for layers that were merely unchecked.
-        rain_pct, rain_label = compute_rain_stats(roi, start_date, end_date)
-        soc_val, soc_label   = compute_soc_stats(roi)
+        # Optional layers are lazy: EE graphs built only when toggled.
+        rain_anomaly = compute_rain_anomaly(roi, start_date, end_date) if show_rain else None
+        soc_layer = get_soc_layer(roi) if show_soc else None
+        # Rain stats feed the evidence panel, so they are always shown --
+        # but cached per location+dates. SOC is computed only when its
+        # layer is on; otherwise CSV honestly says "not computed".
+        rain_pct, rain_label = get_rain_stats(
+            district, sector, cell, village_id,
+            str(start_date), str(end_date))
+        if show_soc:
+            soc_val, soc_label = get_soc_stats(district, sector, cell, village_id)
+        else:
+            soc_val, soc_label = None, "— enable SOC layer"
+    _elapsed = time.perf_counter() - _t0
+    st.caption(
+        f"Summary areas at {summary_scale} m scale (district 30 m / "
+        f"sector 20 m / cell & village 10 m; stressed and total use the "
+        f"same scale). Indicators ready in {_elapsed:.1f}s "
+        f"({'cached' if _elapsed < 2 else 'computed'}; first load for a "
+        f"new area/date range is slower)."
+    )
 
     if ndvi_anomaly is None or n_images == 0:
         st.warning(
@@ -1085,13 +1228,23 @@ def main() -> None:
         except Exception as exc:
             st.sidebar.error(f"Supabase: {exc}")
 
-    if parcel_data is None:
+    # ROI geometry/centroid fetched once per location, reused for the
+    # boundary layer, FTW bbox and GeoJSON export (was 3 getInfo calls
+    # on every rerun).
+    _roi_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}"
+    if st.session_state.get("roi_geojson_key") != _roi_key:
         try:
-            coords     = roi.centroid(maxError=1).coordinates().getInfo()
-            map_center = [coords[1], coords[0]]
-            zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
+            st.session_state["roi_geojson"] = roi.getInfo()
+            _c = roi.centroid(maxError=1).coordinates().getInfo()
+            st.session_state["roi_center"] = [_c[1], _c[0]]
         except Exception:
-            pass
+            st.session_state["roi_geojson"] = None
+            st.session_state["roi_center"] = None
+        st.session_state["roi_geojson_key"] = _roi_key
+    roi_geojson = st.session_state.get("roi_geojson")
+    if parcel_data is None and st.session_state.get("roi_center"):
+        map_center = st.session_state["roi_center"]
+        zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
 
     # KPI Row
     if stress_pct > HIGH_ALERT_PCT:
@@ -1170,7 +1323,7 @@ def main() -> None:
 
     try:
         folium.GeoJson(
-            roi.getInfo(),
+            roi_geojson,
             name=f"{location_label} Boundary",
             style_function=lambda _: {
                 "fillColor":   "#ffd700" if is_sector_mode else "#2c7bb6",
@@ -1230,10 +1383,12 @@ def main() -> None:
             )
         else:
             try:
-                bounds = roi.bounds(maxError=10).coordinates().getInfo()[0]
-                xs = [c[0] for c in bounds]
-                ys = [c[1] for c in bounds]
-                ftw_features, ftw_note = load_ftw_fields((min(xs), min(ys), max(xs), max(ys)))
+                _fb = _feature_bbox({"geometry": roi_geojson}) if roi_geojson else None
+                if _fb is None:
+                    raise ValueError("ROI bounds unavailable")
+                # Rounded bbox: stable cache key across reruns.
+                ftw_features, ftw_note = load_ftw_fields(
+                    tuple(round(v, 4) for v in _fb))
                 st.caption(f"{ftw_note}. {FTW_ATTRIBUTION} Click a field to scan it.")
                 if ftw_features:
                     folium.GeoJson(
@@ -1367,6 +1522,8 @@ def main() -> None:
                 )
                 if len(ts_df) > 1:
                     st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
+                if ts_reason:
+                    st.caption(ts_reason)
                 st.caption(
                     f"Cropland NDVI, weekly median composites "
                     f"({len(ts_df)} point{'s' if len(ts_df) != 1 else ''}) · "
@@ -1456,7 +1613,7 @@ def main() -> None:
     try:
         st.sidebar.download_button(
             "⬇ Boundary (GeoJSON)",
-            data=json.dumps(roi.getInfo()),
+            data=json.dumps(roi_geojson),
             file_name=f"boundary_{location_label.lower().replace(' ','_')}.geojson",
             mime="application/json",
         )
