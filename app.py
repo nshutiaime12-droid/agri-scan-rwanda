@@ -1025,6 +1025,275 @@ def _show_parcel_stats(title: str, stats: dict) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# OFFICER WORKFLOW: watchlist, crop value-at-risk, ground truth, SMS draft
+# All lazy/cached: nothing here computes until the officer asks. Defaults
+# below are ILLUSTRATIVE and editable -- not official Rwanda statistics.
+# ─────────────────────────────────────────────────────────────────────────────
+CROP_DEFAULTS = {  # crop: (expected yield t/ha, price RWF/kg) illustrative
+    "Maize": (2.0, 400), "Beans": (1.0, 800), "Banana": (15.0, 200),
+    "Cassava": (12.0, 150), "Irish potato": (10.0, 300),
+    "Sweet potato": (8.0, 200), "Other": (1.5, 400),
+}
+GROWTH_STAGES = ["Unknown", "Early / germination", "Vegetative",
+                 "Flowering", "Grain / tuber filling", "Maturing"]
+_STAGE_FACTOR = {  # (low, high) sensitivity multiplier, assumption
+    "Unknown": (0.7, 1.2), "Early / germination": (0.4, 0.8),
+    "Vegetative": (0.8, 1.1), "Flowering": (1.0, 1.3),
+    "Grain / tuber filling": (0.9, 1.2), "Maturing": (0.3, 0.7),
+}
+
+
+def loss_fraction_range(stress_pct: float, median_z: float | None,
+                        stage: str) -> tuple[float, float]:
+    """Transparent assumed loss-fraction range (not a measured yield model).
+
+    Severity 0..1 from median z if known (z=-0.5 -> 0, z=-2 -> 1), else
+    from stressed share. Loss = severity x 15-45% x stage factor, capped
+    at 70%. Duration of stress is unknown, hence a range, never a point.
+    """
+    if median_z is not None:
+        severity = max(0.0, min(1.0, (-median_z - 0.5) / 1.5))
+    else:
+        severity = max(0.0, min(1.0, stress_pct / 100.0))
+    lo_f, hi_f = _STAGE_FACTOR.get(stage, (0.7, 1.2))
+    low = min(0.70, severity * 0.15 * lo_f)
+    high = min(0.70, severity * 0.45 * hi_f)
+    return round(low, 3), round(max(low, high), 3)
+
+
+def value_at_risk(area_ha: float, yield_t_ha: float, price_rwf_kg: float,
+                  loss_low: float, loss_high: float) -> dict:
+    """area x expected yield x price x loss fraction, as a range."""
+    expected_kg = max(0.0, area_ha) * max(0.0, yield_t_ha) * 1000.0
+    return {
+        "expected_kg": expected_kg,
+        "loss_kg_low": expected_kg * loss_low,
+        "loss_kg_high": expected_kg * loss_high,
+        "loss_rwf_low": expected_kg * loss_low * price_rwf_kg,
+        "loss_rwf_high": expected_kg * loss_high * price_rwf_kg,
+    }
+
+
+def rank_watchlist(rows: list[dict]) -> list[dict]:
+    """Rank areas visit-first: stressed % weighted by data confidence.
+
+    Confidence factor from Sentinel-2 scene count: >=8 -> 1.0, >=3 ->
+    0.85, 1-2 -> 0.65, 0 -> 0. Rows need name/stress_pct/n_images.
+    """
+    ranked = []
+    for r in rows:
+        n = r.get("n_images") or 0
+        factor = 1.0 if n >= 8 else 0.85 if n >= 3 else 0.65 if n > 0 else 0.0
+        score = round((r.get("stress_pct") or 0.0) * factor, 1)
+        if n == 0:
+            reason = "No clear scenes in window — check clouds before visiting"
+        elif (r.get("stress_pct") or 0) > HIGH_ALERT_PCT:
+            reason = f"High stress ({r['stress_pct']}%), {n} scene(s)"
+        elif (r.get("stress_pct") or 0) > MODERATE_ALERT_PCT:
+            reason = f"Moderate stress ({r['stress_pct']}%), {n} scene(s)"
+        else:
+            reason = f"Low stress ({r.get('stress_pct', 0)}%), {n} scene(s)"
+        if 0 < n < 3:
+            reason += " — low confidence, verify on site"
+        ranked.append({**r, "score": score, "reason": reason})
+    return sorted(ranked, key=lambda r: r["score"], reverse=True)
+
+
+def sms_segments(text: str) -> int:
+    """SMS segment count: 160 chars GSM-7, 70 if non-ASCII present."""
+    limit = 160 if all(ord(c) < 128 for c in text) else 70
+    return max(1, -(-len(text) // limit))
+
+
+def sms_drafts(location: str, stress_pct: float, season: str,
+               top_area: str | None = None) -> tuple[str, str]:
+    """(English, Kinyarwanda) weekly advisory drafts. Preview only."""
+    if stress_pct > HIGH_ALERT_PCT:
+        en_action = "Crops show strong stress. Please check water and soil, and contact your agronomist."
+        rw_action = "Imyaka igaragaza ibibazo bikomeye. Reba amazi n'ubutaka, vugana n'umuhinzi w'umujyanama."
+    elif stress_pct > MODERATE_ALERT_PCT:
+        en_action = "Some crop stress seen. Monitor closely and check soil moisture."
+        rw_action = "Hari ibibazo bimwe ku myaka. Kurikirana neza, reba ubushuhe bw'ubutaka."
+    else:
+        en_action = "Crops look stable. Continue normal care."
+        rw_action = "Imyaka imeze neza. Komeza kuyitaho nk'ibisanzwe."
+    top_en = f" Visit first: {top_area}." if top_area else ""
+    top_rw = f" Banze musure: {top_area}." if top_area else ""
+    en = f"AgriScan {location}: {stress_pct}% of cropland stressed. {en_action}{top_en}"
+    rw = f"AgriScan {location}: {stress_pct}% by'ubutaka buhinzwe bufite ibibazo. {rw_action}{top_rw}"
+    return en, rw
+
+
+def _watchlist_rows(district, sector, cell, cell_villages,
+                    start_date, end_date) -> list[dict]:
+    """Bounded: cells of one sector (~5) or villages of one cell.
+    Reuses the 6 h cached anomaly summary; never all districts."""
+    rows = []
+    if cell and cell_villages:
+        targets = [(v["name"], cell, v["village_id"]) for v in cell_villages]
+    else:
+        targets = [(c, c, None)
+                   for c in SECTOR_CELLS.get(f"{district}|{sector}", [])]
+    for name, target_cell, village_id in targets:
+        summary = get_anomaly_summary(district, sector, target_cell,
+                                      village_id, str(start_date),
+                                      str(end_date))
+        total = get_total_cropland_km2(district, sector, target_cell,
+                                       village_id)
+        pct = round(summary["stress_km2"] / total * 100, 1) if total > 0 else 0.0
+        rows.append({"name": name, "stress_pct": pct,
+                     "stress_km2": summary["stress_km2"],
+                     "total_km2": total, "n_images": summary["n_images"]})
+    return rank_watchlist(rows)
+
+
+def officer_workflow(district, sector, cell, village, village_id,
+                     cell_villages, start_date, end_date, location_label,
+                     season_label, stress_pct, stress_km2,
+                     total_cropland_km2, n_images, supabase) -> None:
+    st.markdown("---")
+    st.subheader("🧭 Officer Workflow")
+    st.caption("Lazy tools for the sector officer — nothing below computes "
+               "until you open it, so the map stays fast.")
+
+    # 1 ─ Weekly watchlist (button-only, cached summaries)
+    with st.expander("📋 Weekly watchlist — visit first"):
+        if sector == "All Sectors":
+            st.info("Select a sector first; the watchlist ranks its cells "
+                    "(or the selected cell's villages).")
+        else:
+            scope = f"villages in {cell}" if (cell and cell_villages) \
+                else f"cells in {sector}"
+            st.caption(f"Ranks {scope} by stressed % weighted by scene "
+                       "confidence. First run computes each area once "
+                       "(cached 6 h); repeat runs are fast.")
+            wl_key = (f"watchlist|{district}|{sector}|{cell or ''}|"
+                      f"{start_date}|{end_date}")
+            if st.button("Compute weekly watchlist"):
+                with st.spinner("Ranking areas (cached after first run)…"):
+                    try:
+                        st.session_state[wl_key] = _watchlist_rows(
+                            district, sector, cell, cell_villages,
+                            start_date, end_date)
+                    except Exception as exc:
+                        st.warning(f"Watchlist unavailable: {exc}")
+            ranked = st.session_state.get(wl_key)
+            if ranked:
+                for i, r in enumerate(ranked[:3], 1):
+                    st.markdown(f"**{i}. {r['name']}** — {r['reason']}")
+                st.dataframe(pd.DataFrame(ranked), use_container_width=True)
+                st.session_state["watchlist_top"] = ranked[0]["name"]
+
+    # 2 ─ Officer-confirmed crop + value at risk
+    with st.expander("🌽 Crop & value at risk (gusarura)"):
+        parcel = st.session_state.get("last_parcel_stats") or {}
+        default_area = parcel.get("area_ha") or 0.5
+        area_source = ("selected/drawn parcel" if parcel.get("area_ha")
+                       else "manual default — edit it")
+        c1, c2, c3 = st.columns(3)
+        crop = c1.selectbox("Officer-confirmed crop", list(CROP_DEFAULTS))
+        stage = c2.selectbox("Growth stage", GROWTH_STAGES)
+        planting = c3.date_input("Planting date (optional)", value=None)
+        d_yield, d_price = CROP_DEFAULTS[crop]
+        c4, c5, c6 = st.columns(3)
+        area_ha = c4.number_input(f"Area (ha, {area_source})",
+                                  min_value=0.0, value=float(default_area),
+                                  step=0.1)
+        yield_t = c5.number_input("Expected yield (t/ha, editable assumption)",
+                                  min_value=0.0, value=float(d_yield), step=0.1)
+        price = c6.number_input("Price (RWF/kg, editable assumption)",
+                                min_value=0.0, value=float(d_price), step=10.0)
+        price_date = st.date_input("Price date", value=date.today())
+        st.caption("Yield/price defaults are illustrative assumptions, not "
+                   "official Rwanda statistics — edit them with local values. "
+                   f"Total cropland in {location_label}: "
+                   f"{total_cropland_km2} km² if you need an area-wide figure.")
+        median_z = parcel.get("median_z")
+        loss_low, loss_high = loss_fraction_range(stress_pct, median_z, stage)
+        var = value_at_risk(area_ha, yield_t, price, loss_low, loss_high)
+        st.markdown(
+            f"**Formula:** area × expected yield × price × loss fraction. "
+            f"Assumed loss {loss_low:.0%}–{loss_high:.0%} of expected harvest "
+            f"(from {'parcel median z' if median_z is not None else 'stressed %'} "
+            f"and {stage.lower()} stage; stress duration unknown, so a range)."
+        )
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Expected harvest", f"{var['expected_kg']:,.0f} kg")
+        m2.metric("At risk at gusarura",
+                  f"{var['loss_kg_low']:,.0f}–{var['loss_kg_high']:,.0f} kg")
+        m3.metric("Cash value at risk",
+                  f"{var['loss_rwf_low']:,.0f}–{var['loss_rwf_high']:,.0f} RWF")
+        st.caption(f"{crop}, price {price:,.0f} RWF/kg as of {price_date}"
+                   + (f", planted {planting}" if planting else "")
+                   + ". Planning range only — confirm in the field before advising spending.")
+
+    # 3 ─ Ground-truth feedback (session + CSV; Supabase only if configured)
+    with st.expander("✅ Ground-truth feedback"):
+        st.caption("Record what you found on site. No personal data. "
+                   "Stored in this session and downloadable as CSV"
+                   + ("; also inserted into the configured Supabase table."
+                      if _secret("GROUND_TRUTH_TABLE") else
+                      " (set GROUND_TRUTH_TABLE secret to also save to Supabase)."))
+        with st.form("ground_truth_form"):
+            verdict = st.selectbox(
+                "Field verdict",
+                ["Correct — stress confirmed", "False alarm",
+                 "Already harvested", "Pest / disease", "Water problem",
+                 "Nutrient problem", "Other"])
+            note = st.text_input("Note (optional, no personal data)")
+            submitted = st.form_submit_button("Save ground-truth record")
+        if submitted:
+            record = {
+                "recorded_at": date.today().isoformat(),
+                "district": district, "sector": sector,
+                "cell": cell or "", "village": village or "",
+                "window_start": str(start_date), "window_end": str(end_date),
+                "stress_pct": stress_pct, "stress_km2": stress_km2,
+                "n_images": n_images, "verdict": verdict, "note": note,
+            }
+            records = st.session_state.setdefault("ground_truth", [])
+            records.append(record)
+            table = _secret("GROUND_TRUTH_TABLE")
+            if supabase and table:
+                try:
+                    supabase.table(table).insert(record).execute()
+                    st.success("Saved to session, CSV below, and Supabase.")
+                except Exception as exc:
+                    st.warning(f"Saved to session/CSV; Supabase insert failed: {exc}")
+            else:
+                st.success("Saved to session — download the CSV below.")
+        records = st.session_state.get("ground_truth", [])
+        if records:
+            df = pd.DataFrame(records)
+            st.dataframe(df, use_container_width=True)
+            st.download_button("⬇ Ground-truth records (CSV)",
+                               data=df.to_csv(index=False).encode("utf-8"),
+                               file_name="agriscan_ground_truth.csv",
+                               mime="text/csv")
+
+    # 4 ─ SMS draft approval preview (NO sending)
+    with st.expander("📱 SMS advisory draft (preview only)"):
+        st.caption("Draft for officer approval. Nothing is sent from here — "
+                   "Africa's Talking sending stays disabled until the rotated "
+                   "key is configured. Send only to farmers who opted in; "
+                   "honour STOP/opt-out.")
+        en, rw = sms_drafts(location_label, stress_pct, season_label,
+                            st.session_state.get("watchlist_top"))
+        lang = st.radio("Language", ["Kinyarwanda", "English"], horizontal=True)
+        draft = rw if lang == "Kinyarwanda" else en
+        edited = st.text_area("Draft message (editable)", value=draft,
+                              height=90)
+        st.caption(f"{len(edited)} characters · {sms_segments(edited)} SMS segment(s)")
+        approved = st.checkbox("Officer approved this draft")
+        st.download_button("⬇ Approved draft (txt)",
+                           data=edited.encode("utf-8"),
+                           file_name="agriscan_sms_draft.txt",
+                           mime="text/plain", disabled=not approved)
+        if not approved:
+            st.caption("Tick officer approval to enable the download/copy text.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # MAP LEGEND HTML
 # ─────────────────────────────────────────────────────────────────────────────
 NDVI_LEGEND_HTML = """
@@ -1454,9 +1723,11 @@ def main() -> None:
     if selected_field and ndvi_anomaly is not None:
         try:
             field_geom = ee.Geometry(selected_field["geometry"])
+            _parcel_stats = compute_parcel_stats(ndvi_anomaly, field_geom)
+            st.session_state["last_parcel_stats"] = _parcel_stats
             _show_parcel_stats(
                 "🎯 Selected Field Analytics (FTW predicted field)",
-                compute_parcel_stats(ndvi_anomaly, field_geom),
+                _parcel_stats,
             )
             st.caption(FTW_ATTRIBUTION)
             if st.button("Clear selected field"):
@@ -1483,6 +1754,7 @@ def main() -> None:
             farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
             if ndvi_anomaly is not None:
                 stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
+                st.session_state["last_parcel_stats"] = stats
                 plot_z_val = stats["median_z"]
                 _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
                 if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
@@ -1606,6 +1878,11 @@ def main() -> None:
         else:
             sms += "✅ Conditions stable. Routine monitoring advised."
         st.info(sms)
+
+    officer_workflow(district, sector, cell, village, village_id,
+                     cell_villages, start_date, end_date, location_label,
+                     season_label, stress_pct, stress_km2,
+                     total_cropland_km2, n_images, supabase)
 
     # ── Exports ───────────────────────────────────────────────────────────────
     st.sidebar.markdown("---")

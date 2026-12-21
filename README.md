@@ -121,3 +121,17 @@ identity is composite (`District|Sector|Cell|village_id`).
 ## Performance (balanced caching)
 
 Anomaly summaries (incl. 2019-2024 baseline) are cached per district/sector/cell/village + date range for 6 h; rain stats cached 6 h, SOC/total cropland 24 h. Summary areas use adaptive scale (district 30 m, sector 20 m, cell/village 10 m; stressed and total always same scale, labelled in-app). SOC computes only when its layer is enabled. First load for a new area/date range still pays Earth Engine cold computation; repeat views and map clicks reuse cache.
+
+
+## Officer workflow
+
+Lazy tools below the farmer summary (nothing computes until opened):
+weekly watchlist ranking the selected sector's cells (or cell's villages)
+by stressed % weighted by scene confidence, reusing the 6 h cached anomaly
+summary; officer-confirmed crop value-at-risk at gusarura as a range
+(area x expected yield x price x assumed loss fraction; yield/price
+defaults are illustrative and editable, not official statistics);
+ground-truth feedback stored in session with CSV download (Supabase insert
+only if a `GROUND_TRUTH_TABLE` secret names an existing table; no schema
+is assumed or created); and a Kinyarwanda/English SMS advisory draft
+preview with officer approval — no sending from the app.
