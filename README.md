@@ -164,10 +164,14 @@ EE_PROJECT=... EE_SERVICE_ACCOUNT_FILE=/path/to/key.json \
 python scripts/precompute_watchlists.py --all   # all 416 sectors
 ```
 
-`.github/workflows/precompute-watchlists.yml` runs it weekly
-(Monday 03:00 UTC) and on manual dispatch, committing the updated
-JSON (partial progress is committed even on timeout). **It is not
-active until the repository owner adds two GitHub Actions secrets**
-(Settings -> Secrets and variables -> Actions): `EE_SERVICE_ACCOUNT_JSON`
-(the full Earth Engine service-account JSON key) and `EE_PROJECT`.
-Credentials are read only from secrets/environment, never committed.
+The weekly GitHub Actions job (Monday 03:00 UTC + manual dispatch,
+committing the updated JSON, partial progress kept on timeout) is
+provided as `docs/precompute-watchlists.workflow.yml`. It is **not
+active yet**: the automation that prepared this change does not have
+GitHub `workflows` permission, so the repository owner must (1) copy
+that file to `.github/workflows/precompute-watchlists.yml` in the
+GitHub web UI (Add file -> Create new file, paste contents), and
+(2) add two GitHub Actions secrets (Settings -> Secrets and variables
+-> Actions): `EE_SERVICE_ACCOUNT_JSON` (the full Earth Engine
+service-account JSON key) and `EE_PROJECT`. Credentials are read only
+from secrets/environment, never committed.
