@@ -104,3 +104,7 @@ Before any live sending:
   a monthly cap agreed with whoever pays.
 - Audit log: who approved, when, template version, recipient count,
   delivery results — no message sent without a named human approver.
+
+## Boundary data
+
+Sector/cell geometries use composite keys (`District|Sector`, `District|Sector|Cell`) in `rwanda_sectors.json` / `rwanda_cells.json`, with dropdowns generated into `boundary_index.json` by `scripts/regenerate_boundaries.py` (416 sectors, 2,148 cell features; one split cell polygon merged). Name-only keys previously overwrote duplicate place names — e.g. Gashora showed 2 of its 5 cells.
