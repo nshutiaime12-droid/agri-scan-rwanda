@@ -23,10 +23,12 @@ Usage:
   python scripts/precompute_watchlists.py --district Bugesera --sector Gashora --villages
 
 Auth (never commit credentials): set EE_PROJECT and either
-EE_SERVICE_ACCOUNT_JSON (the service-account JSON as a string, e.g. a
-GitHub Actions secret) or EE_SERVICE_ACCOUNT_FILE / --service-account-file
-(path to the JSON key file). Without a service account it falls back to
-Earth Engine's default credentials for EE_PROJECT.
+EE_SERVICE_ACCOUNT_JSON or EE_SERVICE_ACCOUNT_FILE / --service-account-file
+(path to the JSON key file). For EE_SERVICE_ACCOUNT_JSON, raw
+service-account JSON is preferred; a Streamlit secrets TOML document
+containing a [gcp_service_account] table is also accepted, because that is
+the format operators often copy from Streamlit. Without a service account
+it falls back to Earth Engine's default credentials for EE_PROJECT.
 
 Resumable: entries fresher than --max-age-days (default 7) are skipped
 unless --force; the output file is rewritten after every sector, so a
@@ -37,7 +39,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+import tomllib
 import time
 import urllib.parse
 import urllib.request
@@ -121,19 +125,89 @@ def entry_is_fresh(entry: dict | None, max_age_days: float,
 
 
 # ── Earth Engine core (mirrors app.py; see module docstring) ────────────────
+def normalize_ee_project(project: str | None) -> str | None:
+    """Return a bare EE project id from common secret-paste formats.
+
+    Accepts a normal id unchanged, a quoted id, or a Streamlit-style
+    assignment such as EE_PROJECT = "my-project". Never logs the value.
+    """
+    if project is None:
+        return None
+    value = str(project).strip()
+    match = re.match(r"^EE_PROJECT\s*=\s*(.+)$", value, flags=re.DOTALL)
+    if match:
+        value = match.group(1).strip()
+    while len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value or None
+
+
+def _normalize_service_account_key(key: dict) -> dict:
+    normalized = dict(key)
+    private_key = normalized.get("private_key")
+    if isinstance(private_key, str):
+        # TOML literal strings / copied Streamlit values may retain the
+        # two-character sequence backslash-n instead of real newlines.
+        normalized["private_key"] = (
+            private_key.replace("\\r\\n", "\n").replace("\\n", "\n"))
+    if not normalized.get("client_email"):
+        raise SystemExit(
+            "EE_SERVICE_ACCOUNT_JSON parsed, but it has no client_email. "
+            "Use the full service-account JSON (preferred) or the Streamlit "
+            "[gcp_service_account] TOML table. Secret content was not printed.")
+    return normalized
+
+
+def parse_service_account_secret(raw: str) -> dict:
+    """Parse raw service-account JSON or Streamlit [gcp_service_account] TOML.
+
+    Raw JSON is preferred. The TOML form is accepted because operators may
+    copy the whole Streamlit secrets block into the GitHub secret. Error
+    messages deliberately never include any secret content.
+    """
+    text = raw.strip()
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        return _normalize_service_account_key(parsed)
+
+    try:
+        parsed_toml = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, TypeError):
+        parsed_toml = None
+    if isinstance(parsed_toml, dict):
+        table = parsed_toml.get("gcp_service_account")
+        if isinstance(table, dict):
+            return _normalize_service_account_key(table)
+
+    raise SystemExit(
+        "Could not parse EE_SERVICE_ACCOUNT_JSON. Paste either the raw "
+        "service-account JSON (preferred, starting with {) or Streamlit "
+        "secrets TOML containing a [gcp_service_account] table. "
+        "Secret content was not printed.")
+
+
 def init_ee(project: str | None, sa_file: str | None) -> None:
     import ee
 
-    sa_json = os.environ.get("EE_SERVICE_ACCOUNT_JSON")
-    if sa_json:
-        key = json.loads(sa_json)
-        creds = ee.ServiceAccountCredentials(key["client_email"], key_data=sa_json)
-        ee.Initialize(creds, project=project or key.get("project_id"))
+    project = normalize_ee_project(project)
+    sa_secret = os.environ.get("EE_SERVICE_ACCOUNT_JSON")
+    if sa_secret:
+        key = parse_service_account_secret(sa_secret)
+        creds = ee.ServiceAccountCredentials(
+            key["client_email"], key_data=json.dumps(key))
+        ee.Initialize(
+            creds,
+            project=project or normalize_ee_project(key.get("project_id")))
     elif sa_file or os.environ.get("EE_SERVICE_ACCOUNT_FILE"):
         path = sa_file or os.environ["EE_SERVICE_ACCOUNT_FILE"]
-        key = json.loads(Path(path).read_text())
+        key = _normalize_service_account_key(json.loads(Path(path).read_text()))
         creds = ee.ServiceAccountCredentials(key["client_email"], key_file=path)
-        ee.Initialize(creds, project=project or key.get("project_id"))
+        ee.Initialize(
+            creds,
+            project=project or normalize_ee_project(key.get("project_id")))
     elif project:
         ee.Initialize(project=project)
     else:
