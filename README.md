@@ -129,8 +129,13 @@ Lazy tools below the farmer summary (nothing computes until opened):
 weekly watchlist ranking the selected sector's cells (or cell's villages)
 by stressed % weighted by scene confidence, reusing the 6 h cached anomaly
 summary; officer-confirmed crop value-at-risk at gusarura as a range
-(area x expected yield x price x assumed loss fraction; yield/price
-defaults are illustrative and editable, not official statistics);
+(area x expected yield x price x assumed loss fraction; defaults are
+editable, not official statistics — maize 600 and beans 1,800 RWF/kg
+from Esoko farmgate observations via TangaBid, 14-18 Dec 2026, price
+date 18 Dec 2026; retail can be higher, e.g. beans retail
+2,000-3,000 RWF/kg in Nov 2026 Karongi/Nyagatare/Rusizi/Rwamagana
+market surveys, so officers should edit to the local market; other
+crop prices remain illustrative);
 ground-truth feedback stored in session with CSV download (Supabase insert
 only if a `GROUND_TRUTH_TABLE` secret names an existing table; no schema
 is assumed or created); and a Kinyarwanda/English SMS advisory draft

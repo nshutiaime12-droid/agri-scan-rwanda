@@ -1027,10 +1027,22 @@ def _show_parcel_stats(title: str, stats: dict) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # OFFICER WORKFLOW: watchlist, crop value-at-risk, ground truth, SMS draft
 # All lazy/cached: nothing here computes until the officer asks. Defaults
-# below are ILLUSTRATIVE and editable -- not official Rwanda statistics.
+# below are editable assumptions -- not official Rwanda statistics.
+# Maize/beans prices: Esoko farmgate observations via TangaBid,
+# 14-18 Dec 2026 (maize 500-650 RWF/kg; beans Ibinyarwanda 1,700,
+# Mutiki/Shyushya 1,800, Colta 2,100). Retail can be higher (Nov 2026
+# market surveys: beans retail 2,000-3,000 RWF/kg in Karongi, Nyagatare,
+# Rusizi, Rwamagana). Officer should edit to the local market price.
+# Other crop prices remain illustrative (no Dec 2026 evidence checked).
 # ─────────────────────────────────────────────────────────────────────────────
-CROP_DEFAULTS = {  # crop: (expected yield t/ha, price RWF/kg) illustrative
-    "Maize": (2.0, 400), "Beans": (1.0, 800), "Banana": (15.0, 200),
+PRICE_DEFAULT_DATE = date(2026, 12, 18)
+PRICE_SOURCE_NOTE = (
+    "Maize/beans price defaults: Esoko farmgate observations "
+    "14–18 Dec 2026 (maize 500–650 RWF/kg; beans 1,700–2,100 by "
+    "variety). Retail prices can be higher — edit to your local market."
+)
+CROP_DEFAULTS = {  # crop: (expected yield t/ha, price RWF/kg) editable
+    "Maize": (2.0, 600), "Beans": (1.0, 1800), "Banana": (15.0, 200),
     "Cassava": (12.0, 150), "Irish potato": (10.0, 300),
     "Sweet potato": (8.0, 200), "Other": (1.5, 400),
 }
@@ -1203,9 +1215,10 @@ def officer_workflow(district, sector, cell, village, village_id,
                                   min_value=0.0, value=float(d_yield), step=0.1)
         price = c6.number_input("Price (RWF/kg, editable assumption)",
                                 min_value=0.0, value=float(d_price), step=10.0)
-        price_date = st.date_input("Price date", value=date.today())
-        st.caption("Yield/price defaults are illustrative assumptions, not "
-                   "official Rwanda statistics — edit them with local values. "
+        price_date = st.date_input("Price date", value=PRICE_DEFAULT_DATE)
+        st.caption(PRICE_SOURCE_NOTE + " Yield defaults and other crop "
+                   "prices are illustrative assumptions, not official "
+                   "Rwanda statistics — edit them with local values. "
                    f"Total cropland in {location_label}: "
                    f"{total_cropland_km2} km² if you need an area-wide figure.")
         median_z = parcel.get("median_z")
