@@ -141,3 +141,37 @@ ground-truth feedback stored in session with CSV download (Supabase insert
 only if a `GROUND_TRUTH_TABLE` secret names an existing table; no schema
 is assumed or created); and a Kinyarwanda/English SMS advisory draft
 preview with officer approval — no sending from the app.
+
+## Precomputed watchlists (instant officer screen)
+
+`scripts/precompute_watchlists.py` precomputes weekly watchlists ahead
+of time (same stress definition/scales as the app) into
+`precomputed_watchlists.json`: one entry per sector ranking its cells
+(`District|Sector`), plus optional village entries per cell
+(`District|Sector|Cell`, `--villages`). The app loads a fresh
+(<= 7 days) entry instantly and labels its computed date, window and
+source; if the file is absent/stale it computes on demand as before
+(6 h cache) and labels that too. A "Recompute for selected dates"
+button always bypasses the precomputed entry.
+
+Run it manually for a pilot sector, one district, or everywhere
+(resumable — fresh entries are skipped, progress is written after
+every sector):
+
+```bash
+EE_PROJECT=... EE_SERVICE_ACCOUNT_FILE=/path/to/key.json \
+  python scripts/precompute_watchlists.py --district Bugesera --sector Gashora
+python scripts/precompute_watchlists.py --all   # all 416 sectors
+```
+
+The weekly GitHub Actions job (Monday 03:00 UTC + manual dispatch,
+committing the updated JSON, partial progress kept on timeout) is
+provided as `docs/precompute-watchlists.workflow.yml`. It is **not
+active yet**: the automation that prepared this change does not have
+GitHub `workflows` permission, so the repository owner must (1) copy
+that file to `.github/workflows/precompute-watchlists.yml` in the
+GitHub web UI (Add file -> Create new file, paste contents), and
+(2) add two GitHub Actions secrets (Settings -> Secrets and variables
+-> Actions): `EE_SERVICE_ACCOUNT_JSON` (the full Earth Engine
+service-account JSON key) and `EE_PROJECT`. Credentials are read only
+from secrets/environment, never committed.
