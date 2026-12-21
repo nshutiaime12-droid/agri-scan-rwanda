@@ -5,7 +5,7 @@ import urllib.parse
 import urllib.request
 import time
 from functools import lru_cache
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import ee
 import folium
@@ -1344,6 +1344,60 @@ def _watchlist_rows(district, sector, cell, cell_villages,
     return rank_watchlist(rows)
 
 
+# ── Precomputed watchlists (scripts/precompute_watchlists.py) ──────────────
+# Optional instant layer: if precomputed_watchlists.json (committed by the
+# weekly GitHub Actions job) has a fresh (<=7 days) entry for this sector's
+# cells or this cell's villages, the watchlist loads immediately with its
+# computed date/window/source labelled. Absent/stale/unreadable file ->
+# unchanged on-demand computation (6 h cached summaries), labelled as such.
+_PRECOMPUTED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "precomputed_watchlists.json")
+PRECOMPUTED_MAX_AGE_DAYS = 7
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def _load_precomputed_watchlists() -> dict:
+    try:
+        with open(_PRECOMPUTED_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def precomputed_watchlist(district, sector, cell, cell_villages,
+                          max_age_days=PRECOMPUTED_MAX_AGE_DAYS,
+                          now=None, data=None):
+    """Fresh precomputed entry for this scope, or None.
+
+    Cell scope (villages) is tried only when a cell with villages is
+    selected; otherwise the sector's cells entry. Fresh = computed_at
+    within max_age_days and rows present. Pure logic (data/now injectable
+    for tests); never raises on malformed file content.
+    """
+    try:
+        if data is None:
+            data = _load_precomputed_watchlists()
+        entries = data.get("entries") or {}
+        if cell and cell_villages:
+            key = f"{district}|{sector}|{cell}"
+        else:
+            key = f"{district}|{sector}"
+        entry = entries.get(key)
+        if not entry or not entry.get("rows"):
+            return None
+        computed = datetime.fromisoformat(entry["computed_at"])
+        if computed.tzinfo is None:
+            computed = computed.replace(tzinfo=timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        if (now - computed) > timedelta(days=max_age_days):
+            return None
+        return {**entry, "key": key,
+                "source": data.get("source", "precomputed_watchlists.json")}
+    except Exception:
+        return None
+
+
 def officer_workflow(district, sector, cell, village, village_id,
                      cell_villages, start_date, end_date, location_label,
                      season_label, stress_pct, stress_km2,
@@ -1361,21 +1415,59 @@ def officer_workflow(district, sector, cell, village, village_id,
         else:
             scope = f"villages in {cell}" if (cell and cell_villages) \
                 else f"cells in {sector}"
-            st.caption(f"Ranks {scope} by stressed % weighted by scene "
-                       "confidence. First run computes each area once "
-                       "(cached 6 h); repeat runs are fast.")
+            pre = precomputed_watchlist(district, sector, cell, cell_villages)
+            if pre:
+                st.caption(
+                    f"Ranks {scope} by stressed % weighted by scene "
+                    f"confidence. Precomputed watchlist available — "
+                    f"computed {str(pre.get('computed_at', ''))[:10]} for "
+                    f"window {pre.get('window_start')} to "
+                    f"{pre.get('window_end')} (source: precomputed file, "
+                    f"loads instantly). Recompute uses your selected dates "
+                    f"{start_date} to {end_date}.")
+            else:
+                st.caption(f"Ranks {scope} by stressed % weighted by scene "
+                           "confidence. No fresh precomputed watchlist for "
+                           "this area, so it computes on demand for your "
+                           "selected dates (cached 6 h); repeat runs are fast.")
             wl_key = (f"watchlist|{district}|{sector}|{cell or ''}|"
                       f"{start_date}|{end_date}")
-            if st.button("Compute weekly watchlist"):
+            meta_key = wl_key + "|meta"
+            if st.button("Load weekly watchlist" if pre
+                         else "Compute weekly watchlist"):
+                if pre:
+                    st.session_state[wl_key] = pre["rows"]
+                    st.session_state[meta_key] = (
+                        f"Precomputed {str(pre.get('computed_at', ''))[:10]}, "
+                        f"window {pre.get('window_start')} to "
+                        f"{pre.get('window_end')}. Source: "
+                        f"{pre.get('source', 'precomputed_watchlists.json')}")
+                else:
+                    with st.spinner("Ranking areas (cached after first run)…"):
+                        try:
+                            st.session_state[wl_key] = _watchlist_rows(
+                                district, sector, cell, cell_villages,
+                                start_date, end_date)
+                            st.session_state[meta_key] = (
+                                f"Computed now for {start_date} to {end_date} "
+                                "(on demand, cached 6 h).")
+                        except Exception as exc:
+                            st.warning(f"Watchlist unavailable: {exc}")
+            if pre and st.button("Recompute for selected dates"):
                 with st.spinner("Ranking areas (cached after first run)…"):
                     try:
                         st.session_state[wl_key] = _watchlist_rows(
                             district, sector, cell, cell_villages,
                             start_date, end_date)
+                        st.session_state[meta_key] = (
+                            f"Computed now for {start_date} to {end_date} "
+                            "(on demand, cached 6 h).")
                     except Exception as exc:
                         st.warning(f"Watchlist unavailable: {exc}")
             ranked = st.session_state.get(wl_key)
             if ranked:
+                if st.session_state.get(meta_key):
+                    st.caption(st.session_state[meta_key])
                 for i, r in enumerate(ranked[:3], 1):
                     st.markdown(f"**{i}. {r['name']}** — {r['reason']}")
                 st.dataframe(pd.DataFrame(ranked), use_container_width=True)
