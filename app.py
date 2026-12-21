@@ -169,7 +169,7 @@ MODERATE_ALERT_PCT =  5.0
 @st.cache_resource(show_spinner=False)
 def get_supabase() -> Client | None:
     if not SUPABASE_URL or not SUPABASE_KEY:
-        logger.warning("Supabase not configured (SUPABASE_URL/SUPABASE_KEY missing); UPI lookup disabled.")
+        logger.warning("Supabase not configured (SUPABASE_URL/SUPABASE_KEY missing); UPI lookup via LAIS.")
         return None
     try:
         return create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -850,24 +850,153 @@ def get_ndvi_timeseries(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FIELD BOUNDARIES (Fields of the World, 1st Edition, CC BY 4.0)
+# PARCEL BOUNDARIES (NLA LAIS cadastral parcels via geodata.rw)
 # ─────────────────────────────────────────────────────────────────────────────
-# Verified in STAC 2026-12-21: Rwanda partition
-#   https://data.source.coop/ftw/global-data/predictions/vectors/alpha/
-#     results-by-admin-conf/admin:country_code=RW/Rwanda.parquet
-#   4,145,473 predicted field polygons, 2024-2025, EPSG:4326, CC-BY-4.0.
-# The full partition is far too large to scan per Streamlit rerun, so the
-# app reads a pre-extracted local cache (ftw_fields_cache.geojson) built
-# once with scripts/prepare_ftw_cache.py. If the cache is absent the layer
-# shows a plain "not prepared yet" message instead of failing or guessing.
-# These are model-predicted field units, NOT cadastral/legal parcels.
-FTW_ATTRIBUTION = (
-    "Field boundaries: Fields of the World Global Data (1st Edition), "
-    "Taylor Geospatial Institute and Microsoft AI for Good Research Lab, "
-    "CC BY 4.0. Model predictions, not cadastral parcels."
+# District layers verified 2026-12-21 on
+#   https://geodata.rw/server/rest/services/LAISData/LAIS_Parcels_cc/MapServer
+# Fields verified on Bugesera layer (id 1): objectid, upi, province,
+# district, sector, cell, village, parcel_number, size, area_in_wetland,
+# last_updated_on, shape, st_area(shape), st_length(shape).
+# No owner/personal fields are present; the app requests and displays only
+# upi/district/sector/cell/village/size. Copyright text on the service is
+# blank and no explicit open licence is published, so the dataset is NOT
+# bulk-downloaded or redistributed in this repo: the app queries only the
+# selected village/cell at runtime (capped, cached 24 h), with attribution,
+# while written pilot permission is requested from NLA. If the service is
+# unreachable the app says so plainly and drawn-plot analytics still work;
+# there is no silent fallback to predicted fields (removed from the UI at
+# the owner's request; ftw_fields_cache.geojson remains in the repo dormant).
+LAIS_ATTRIBUTION = (
+    "Parcel boundaries: NLA LAIS via geodata.rw — pilot use, "
+    "permission requested."
 )
-_FTW_CACHE_PATH = os.path.join(os.path.dirname(__file__), "ftw_fields_cache.geojson")
-FTW_MAX_POLYGONS = 2000
+LAIS_SERVICE_URL = (
+    "https://geodata.rw/server/rest/services/LAISData/"
+    "LAIS_Parcels_cc/MapServer"
+)
+# District -> LAIS layer id (Kigali layer covers its three districts).
+LAIS_LAYER_IDS = {
+    "Bugesera": 1, "Burera": 2, "Gakenke": 3, "Gatsibo": 4,
+    "Gicumbi": 5, "Gisagara": 6, "Huye": 7, "Kamonyi": 8,
+    "Karongi": 9, "Kayonza": 10, "Gasabo": 11, "Kicukiro": 11,
+    "Nyarugenge": 11, "Kirehe": 13, "Muhanga": 14, "Musanze": 15,
+    "Ngoma": 16, "Ngororero": 17, "Nyabihu": 18, "Nyagatare": 19,
+    "Nyamagabe": 20, "Nyamasheke": 21, "Nyanza": 22, "Nyaruguru": 23,
+    "Rubavu": 24, "Ruhango": 25, "Rulindo": 26, "Rusizi": 27,
+    "Rutsiro": 28, "Rwamagana": 29,
+}
+LAIS_MAX_PARCELS = 2000  # respectful cap: 2 pages x maxRecordCount 1000
+_LAIS_SAFE_FIELDS = ("upi", "district", "sector", "cell", "village", "size")
+
+
+def _lais_query(layer_id: int, params: dict) -> dict:
+    url = f"{LAIS_SERVICE_URL}/{layer_id}/query?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "AgriScan-Rwanda-pilot/1.0"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _sanitize_lais_feature(feature: dict) -> dict | None:
+    """Whitelist properties: never display/store owner or personal data."""
+    if not feature.get("geometry"):
+        return None
+    props = feature.get("properties", {}) or {}
+    clean = {k: props.get(k) for k in _LAIS_SAFE_FIELDS}
+    if clean.get("size") is not None:
+        try:
+            clean["area_m2"] = float(clean["size"])
+        except (TypeError, ValueError):
+            pass
+    return {"type": "Feature", "geometry": feature["geometry"],
+            "properties": clean}
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def fetch_lais_parcels(district: str, sector: str, cell: str,
+                       village: str,
+                       bbox: tuple[float, float, float, float]
+                       ) -> tuple[list[dict], str]:
+    """LAIS parcels for the selected village/cell only, queried live.
+
+    Attribute filter (sector/cell[/village]) plus the ROI envelope, paged
+    at the service maxRecordCount (1000) up to LAIS_MAX_PARCELS. Returns
+    (features, message); on failure ([], reason) so the UI can degrade
+    visibly while drawn-plot analytics keep working.
+    """
+    layer_id = LAIS_LAYER_IDS.get(district)
+    if layer_id is None:
+        return [], f"No LAIS parcel layer mapped for district {district}."
+    def _esc(v: str) -> str:
+        return v.replace("'", "''")
+    clauses = [f"UPPER(sector)=UPPER('{_esc(sector)}')",
+               f"UPPER(cell)=UPPER('{_esc(cell)}')"]
+    if village:
+        clauses.append(f"UPPER(village)=UPPER('{_esc(village)}')")
+    features: list[dict] = []
+    try:
+        offset = 0
+        while len(features) < LAIS_MAX_PARCELS:
+            payload = _lais_query(layer_id, {
+                "where": " AND ".join(clauses),
+                "geometry": ",".join(str(v) for v in bbox),
+                "geometryType": "esriGeometryEnvelope",
+                "inSR": "4326", "spatialRel": "esriSpatialRelIntersects",
+                "outFields": ",".join(_LAIS_SAFE_FIELDS),
+                "returnGeometry": "true", "outSR": "4326",
+                "geometryPrecision": 6,
+                "resultRecordCount": 1000, "resultOffset": offset,
+                "orderByFields": "objectid", "f": "geojson",
+            })
+            if "error" in payload:
+                return [], f"LAIS parcel service error: {payload['error']}"
+            page = [f for f in (_sanitize_lais_feature(f)
+                                for f in payload.get("features", [])) if f]
+            features.extend(page)
+            if len(payload.get("features", [])) < 1000:
+                break
+            offset += 1000
+    except Exception as exc:
+        logger.warning("LAIS query failed %s|%s|%s|%s: %s",
+                       district, sector, cell, village, exc)
+        return [], (f"LAIS parcel service unreachable ({exc}). "
+                    "Draw a plot boundary to scan an area meanwhile.")
+    features = features[:LAIS_MAX_PARCELS]
+    scope = village or cell
+    note = f"{len(features)} LAIS parcels in {scope}"
+    if len(features) >= LAIS_MAX_PARCELS:
+        note += (f" (capped at {LAIS_MAX_PARCELS}; select a village "
+                 "for fewer, clearer parcels)")
+    if not features:
+        note = (f"No LAIS parcels returned for {scope} ({cell}, {sector}) "
+                "-- name spelling may differ in LAIS.")
+    return features, note
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def fetch_lais_by_upi(district: str, upi: str) -> tuple[dict | None, str]:
+    """One LAIS parcel by UPI within the selected district's layer."""
+    layer_id = LAIS_LAYER_IDS.get(district)
+    if layer_id is None:
+        return None, f"No LAIS parcel layer mapped for district {district}."
+    try:
+        payload = _lais_query(layer_id, {
+            "where": f"upi='{upi.replace(chr(39), chr(39) * 2)}'",
+            "outFields": ",".join(_LAIS_SAFE_FIELDS),
+            "returnGeometry": "true", "outSR": "4326",
+            "geometryPrecision": 6, "resultRecordCount": 1,
+            "f": "geojson",
+        })
+    except Exception as exc:
+        return None, f"LAIS parcel service unreachable ({exc})."
+    if "error" in payload:
+        return None, f"LAIS parcel service error: {payload['error']}"
+    for feature in payload.get("features", []):
+        clean = _sanitize_lais_feature(feature)
+        if clean:
+            return clean, ""
+    return None, (f"UPI '{upi}' not found in {district} LAIS parcels. "
+                  "Check the district selection and UPI format.")
 
 
 def _feature_bbox(feature: dict) -> tuple[float, float, float, float] | None:
@@ -889,53 +1018,6 @@ def _feature_bbox(feature: dict) -> tuple[float, float, float, float] | None:
     return min(xs), min(ys), max(xs), max(ys)
 
 
-@st.cache_resource(show_spinner=False)
-def _ftw_feature_index() -> list:
-    """Parse the FTW cache file ONCE per server process (cache_resource),
-    with per-feature bboxes precomputed. Previously the ~4 MB GeoJSON
-    was re-read/re-parsed and every feature bbox recomputed whenever
-    the bbox cache key changed."""
-    if not os.path.exists(_FTW_CACHE_PATH):
-        return []
-    with open(_FTW_CACHE_PATH) as f:
-        data = json.load(f)
-    features = data.get("features", []) if isinstance(data, dict) else []
-    return [(feat, _feature_bbox(feat)) for feat in features]
-
-
-@st.cache_data(show_spinner=False, ttl=86400)
-def load_ftw_fields(bbox: tuple[float, float, float, float]) -> tuple[list[dict], str]:
-    """Load FTW predicted fields overlapping bbox from the local cache.
-
-    Returns (features, message). Empty features + explanatory message when
-    the cache has not been prepared yet.
-    """
-    if not os.path.exists(_FTW_CACHE_PATH):
-        return [], (
-            "Field-boundary cache not prepared yet. Run "
-            "scripts/prepare_ftw_cache.py once (see README) to build "
-            "ftw_fields_cache.geojson from the FTW Rwanda GeoParquet."
-        )
-    try:
-        indexed = _ftw_feature_index()
-    except Exception as exc:
-        return [], f"Field-boundary cache could not be read: {exc}"
-    minx, miny, maxx, maxy = bbox
-    selected = []
-    for feature, fb in indexed:
-        if fb is None:
-            continue
-        if fb[2] < minx or fb[0] > maxx or fb[3] < miny or fb[1] > maxy:
-            continue
-        selected.append(feature)
-        if len(selected) >= FTW_MAX_POLYGONS:
-            break
-    note = f"{len(selected)} predicted fields shown"
-    if len(selected) >= FTW_MAX_POLYGONS:
-        note += f" (capped at {FTW_MAX_POLYGONS}; zoom to a cell for fewer, clearer fields)"
-    return selected, note
-
-
 def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
     inside = False
     n = len(ring)
@@ -950,7 +1032,7 @@ def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
 
 
 def find_field_at(features: list[dict], lon: float, lat: float) -> dict | None:
-    """Smallest FTW polygon containing the clicked point, or None."""
+    """Smallest parcel polygon containing the clicked point, or None."""
     best, best_area = None, None
     for feature in features:
         geom = feature.get("geometry", {})
@@ -965,7 +1047,7 @@ def find_field_at(features: list[dict], lon: float, lat: float) -> dict | None:
             if any(_point_in_ring(lon, lat, hole) for hole in polygon[1:]):
                 continue
             props = feature.get("properties", {})
-            area = props.get("metrics:area") or props.get("area_m2") or float("inf")
+            area = props.get("area_m2") or props.get("size") or float("inf")
             if best_area is None or area < best_area:
                 best, best_area = feature, area
     return best
@@ -1420,9 +1502,9 @@ def main() -> None:
     show_ndvi = st.sidebar.checkbox("Crop Vigor Z-Score Anomaly (Sentinel-2)", value=True)
     show_rain = st.sidebar.checkbox("Rainfall Anomaly % (CHIRPS)",    value=False)
     show_soc  = st.sidebar.checkbox("Soil Organic Carbon (SoilGrids)", value=False)
-    show_fields = st.sidebar.checkbox("Field boundaries (FTW predicted fields)", value=False)
-    if show_fields:
-        st.sidebar.caption(FTW_ATTRIBUTION)
+    show_parcels = st.sidebar.checkbox("Parcel boundaries (LAIS cadastral parcels)", value=False)
+    if show_parcels:
+        st.sidebar.caption(LAIS_ATTRIBUTION)
 
     try:
         roi, is_sector_mode = build_roi(district, sector, cell, village_id)
@@ -1477,41 +1559,29 @@ def main() -> None:
             "statistics are shown for an empty window."
         )
 
-    # UPI / Parcel Lookup
+    # UPI / Parcel Lookup: LAIS geometry by UPI in the selected district
     map_center = [-1.9403, 29.8739]
     zoom_level = 11
-    parcel_data = None
+    upi_feature = None
     upi = upi_input.strip()
-
-    if upi and not supabase:
-        st.sidebar.warning(
-            "UPI lookup is not configured (Supabase secrets missing). "
-            "Draw a boundary or select a predicted field instead."
-        )
-    if upi and supabase:
-        try:
-            resp = supabase.table("parcels").select("*").eq("upi", upi).execute()
-            if resp.data:
-                parcel_data = resp.data[0]
-                if parcel_data.get("latitude") is None or parcel_data.get("longitude") is None:
-                    st.sidebar.warning(f"UPI '{upi}' found but has no coordinates stored.")
-                    parcel_data = None
-                else:
-                    map_center  = [parcel_data["latitude"], parcel_data["longitude"]]
-                    zoom_level  = 18
-                    st.sidebar.success(f"🎯 {parcel_data.get('village','')} ({parcel_data.get('sector','')})")
-                    st.sidebar.caption(
-                        "UPI result is location only — no parcel geometry is "
-                        "stored yet. Draw the boundary or select a predicted "
-                        "field for parcel statistics."
-                    )
-            else:
-                st.sidebar.warning(f"UPI '{upi}' not found.")
-        except Exception as exc:
-            st.sidebar.error(f"Supabase: {exc}")
+    if upi:
+        upi_feature, upi_error = fetch_lais_by_upi(district, upi)
+        if upi_error:
+            st.sidebar.warning(upi_error)
+        elif upi_feature:
+            _ub = _feature_bbox(upi_feature)
+            if _ub:
+                map_center = [(_ub[1] + _ub[3]) / 2, (_ub[0] + _ub[2]) / 2]
+                zoom_level = 18
+            st.session_state["selected_field"] = upi_feature
+            _p = upi_feature.get("properties", {})
+            st.sidebar.success(
+                f"🎯 UPI {upi} — {_p.get('village') or ''} "
+                f"({_p.get('cell') or ''}, {_p.get('sector') or ''})")
+            st.sidebar.caption(LAIS_ATTRIBUTION)
 
     # ROI geometry/centroid fetched once per location, reused for the
-    # boundary layer, FTW bbox and GeoJSON export (was 3 getInfo calls
+    # boundary layer, LAIS bbox and GeoJSON export (was 3 getInfo calls
     # on every rerun).
     _roi_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}"
     if st.session_state.get("roi_geojson_key") != _roi_key:
@@ -1524,7 +1594,7 @@ def main() -> None:
             st.session_state["roi_center"] = None
         st.session_state["roi_geojson_key"] = _roi_key
     roi_geojson = st.session_state.get("roi_geojson")
-    if parcel_data is None and st.session_state.get("roi_center"):
+    if upi_feature is None and st.session_state.get("roi_center"):
         map_center = st.session_state["roi_center"]
         zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
 
@@ -1639,13 +1709,6 @@ def main() -> None:
         except Exception as exc:
             logger.warning("Village layer error: %s", exc)
 
-    if parcel_data:
-        folium.Marker(
-            location=map_center,
-            popup=f"<b>UPI:</b> {upi}<br><b>Village:</b> {parcel_data.get('village','—')}",
-            icon=folium.Icon(color="red", icon="info-sign"),
-        ).add_to(fmap)
-
     if show_ndvi and ndvi_anomaly is not None:
         add_ee_layer(fmap, ndvi_anomaly, {"min": -2.0, "max": 2.0, "palette": ["d7191c", "fdae61", "ffffbf", "abd9e9", "2c7bb6"]}, "Crop Vigor Z-Score Anomaly")
 
@@ -1655,50 +1718,50 @@ def main() -> None:
     if show_soc:
         add_ee_layer(fmap, soc_layer, {"min": 5, "max": 60, "palette": ["f5f5f5", "c7e9c0", "74c476", "238b45", "00441b"]}, "Soil Organic Carbon (g/kg)")
 
-    ftw_features: list[dict] = []
-    if show_fields:
-        if not is_sector_mode:
+    lais_features: list[dict] = []
+    if show_parcels:
+        if not cell:
             st.info(
-                "Field boundaries are shown at sector/cell level only — "
-                "a whole district contains far too many predicted fields "
-                "to draw usefully. Select a sector or cell."
+                "LAIS parcel boundaries are shown at cell/village level "
+                "only — a whole sector/district contains far too many "
+                "parcels to draw usefully. Select a cell (and village)."
             )
         else:
             try:
                 _fb = _feature_bbox({"geometry": roi_geojson}) if roi_geojson else None
                 if _fb is None:
                     raise ValueError("ROI bounds unavailable")
-                # Rounded bbox: stable cache key across reruns.
-                ftw_features, ftw_note = load_ftw_fields(
+                lais_features, lais_note = fetch_lais_parcels(
+                    district, sector, cell, village or "",
                     tuple(round(v, 4) for v in _fb))
-                st.caption(f"{ftw_note}. {FTW_ATTRIBUTION} Click a field to scan it.")
-                if ftw_features:
+                if lais_features:
+                    st.caption(f"{lais_note}. {LAIS_ATTRIBUTION} "
+                               "Click a parcel to scan it.")
                     folium.GeoJson(
-                        {"type": "FeatureCollection", "features": ftw_features},
-                        name="FTW predicted fields",
+                        {"type": "FeatureCollection", "features": lais_features},
+                        name="LAIS cadastral parcels",
                         show=True,
-                        # Dark outline, no fill: white 1px was invisible
-                        # over the coloured stress raster (user-reported).
                         style_function=lambda _: {
                             "color": "#111111", "weight": 2,
                             "fillColor": "#111111", "fillOpacity": 0,
                         },
                         tooltip=folium.GeoJsonTooltip(
-                            fields=["metrics:area", "confidence"],
-                            aliases=["Area (m²)", "FTW confidence"],
+                            fields=["upi", "village", "size"],
+                            aliases=["UPI", "Village", "Size"],
                             localize=True,
-                        ) if all(
-                            "metrics:area" in f.get("properties", {})
-                            for f in ftw_features[:1]
-                        ) else None,
+                        ),
                     ).add_to(fmap)
+                else:
+                    st.warning(f"{lais_note} {LAIS_ATTRIBUTION}")
             except Exception as exc:
-                st.warning(f"Field boundaries unavailable: {exc}")
+                st.warning(
+                    f"LAIS parcel boundaries unavailable: {exc}. "
+                    "Draw a plot boundary to scan an area meanwhile.")
     selected_field = st.session_state.get("selected_field")
     if selected_field:
         folium.GeoJson(
             selected_field,
-            name="Selected field",
+            name="Selected LAIS parcel",
             style_function=lambda _: {
                 "color": "#ff0000", "weight": 3,
                 "fillColor": "#ff0000", "fillOpacity": 0.15,
@@ -1726,10 +1789,10 @@ def main() -> None:
         if map_data.get("zoom"):
             st.session_state["map_zoom"] = map_data["zoom"]
 
-    # Click-to-select an FTW predicted field
-    if show_fields and ftw_features and map_data and map_data.get("last_clicked"):
+    # Click-to-select an LAIS parcel
+    if show_parcels and lais_features and map_data and map_data.get("last_clicked"):
         clicked = map_data["last_clicked"]
-        found = find_field_at(ftw_features, clicked["lng"], clicked["lat"])
+        found = find_field_at(lais_features, clicked["lng"], clicked["lat"])
         if found is not None:
             st.session_state["selected_field"] = found
             selected_field = found
@@ -1737,17 +1800,22 @@ def main() -> None:
         try:
             field_geom = ee.Geometry(selected_field["geometry"])
             _parcel_stats = compute_parcel_stats(ndvi_anomaly, field_geom)
+            _props = selected_field.get("properties", {})
+            _parcel_stats["upi"] = _props.get("upi")
             st.session_state["last_parcel_stats"] = _parcel_stats
             _show_parcel_stats(
-                "🎯 Selected Field Analytics (FTW predicted field)",
+                f"🎯 Selected Parcel Analytics (LAIS UPI {_props.get('upi') or '—'})",
                 _parcel_stats,
             )
-            st.caption(FTW_ATTRIBUTION)
-            if st.button("Clear selected field"):
+            st.caption(
+                f"{_props.get('village') or ''} · {_props.get('cell') or ''} · "
+                f"{_props.get('sector') or ''} · LAIS size {_props.get('size')}. "
+                f"{LAIS_ATTRIBUTION}")
+            if st.button("Clear selected parcel"):
                 st.session_state.pop("selected_field", None)
                 st.rerun()
         except Exception as exc:
-            st.warning(f"Selected field metrics error: {exc}")
+            st.warning(f"Selected parcel metrics error: {exc}")
 
     # Location Details Section
     st.markdown("### 📍 Farm Location Details")
@@ -1936,7 +2004,7 @@ def main() -> None:
     st.sidebar.markdown("---")
     st.sidebar.caption(
         "Agri-Scan Rwanda v4.0 · Nshuti Aimé · IUSS Pavia\n\n"
-        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover · FTW field boundaries (CC BY 4.0)"
+        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover · LAIS parcel boundaries via geodata.rw (pilot, permission requested)"
     )
 
 
