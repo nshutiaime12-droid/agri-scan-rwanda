@@ -1,8 +1,8 @@
 # AgriScan Rwanda
 
 Satellite-based crop health & food security monitoring for Rwanda —
-Sentinel-2, CHIRPS, SoilGrids, ESA WorldCover, and Fields of the World
-predicted field boundaries.
+Sentinel-2, CHIRPS, SoilGrids, ESA WorldCover, and NLA LAIS
+cadastral parcel boundaries (pilot use, permission requested).
 
 AgriScan compares current Sentinel-2 NDVI (seasonal median composite,
 per-pixel SCL cloud/shadow masking) against a 2019–2024 seasonal
@@ -19,7 +19,7 @@ closed when they are missing; there are no credential defaults in code.
   the service-account secret).
 - `gcp_service_account` or `EE_PRIVATE_KEY_JSON` — Earth Engine service
   account, as before.
-- `SUPABASE_URL`, `SUPABASE_KEY` — optional; only for UPI lookup.
+- `SUPABASE_URL`, `SUPABASE_KEY` — optional; contacts/ground-truth only. UPI lookup uses LAIS.
 - `AT_USERNAME`, `AT_API_KEY`, `AT_SENDER_ID` — optional; SMS alerts are
   not wired to contacts yet.
 
@@ -27,36 +27,33 @@ closed when they are missing; there are no credential defaults in code.
 > to this public repository. It must be rotated/revoked in the provider
 > dashboard — removing it from code does not un-expose git history.
 
-## Field boundaries (parcels)
+## Parcel boundaries (LAIS)
 
-Predicted field polygons come from **Fields of the World Global Data
-(1st Edition)**, Taylor Geospatial Institute and Microsoft AI for Good
-Research Lab, **CC BY 4.0** (Robinson et al. 2026, arXiv:2605.11055).
-Rwanda partition verified in STAC on 2026-12-21: 4,145,473 predicted
-fields, 2024–2025, EPSG:4326:
-`https://data.source.coop/ftw/global-data/predictions/vectors/alpha/results-by-admin-conf/admin:country_code=RW/Rwanda.parquet`
+Parcel polygons are queried live from the National Land Authority LAIS
+service on geodata.rw
+(`https://geodata.rw/server/rest/services/LAISData/LAIS_Parcels_cc/MapServer`,
+district layers, e.g. Bugesera = layer 1). Fields verified 2026-12-21:
+`objectid, upi, province, district, sector, cell, village,
+parcel_number, size, area_in_wetland, last_updated_on, shape,
+st_area(shape), st_length(shape)` — no owner/personal fields. The app
+requests and displays only `upi/district/sector/cell/village/size`.
 
-These are model-predicted remote-sensing field units, **not cadastral
-or legal parcels**, and banana/perennial systems may be missed. Median
-predicted field size in Rwanda is about 0.06 ha, so many parcels contain
-only a handful of 10 m Sentinel-2 pixels; the app reports clear-pixel
-count and warns when a parcel is too small/cloudy for a firm verdict.
+The service copyright text is blank and no explicit open licence is
+published, so the dataset is **not** bulk-downloaded or redistributed in
+this repository. The app queries only the selected village/cell at
+runtime (attribute + envelope filter, paged at maxRecordCount 1000,
+capped at 2,000 parcels, cached 24 h) with attribution "Parcel
+boundaries: NLA LAIS via geodata.rw — pilot use, permission requested",
+while written pilot permission is requested from NLA. UPI search queries
+the selected district layer and selects the parcel geometry. If LAIS is
+unreachable the app says so plainly and drawn-plot scanning still works;
+there is no silent fallback to predicted fields. The former Fields of
+the World predicted-field layer was removed from the UI at the owner's
+request; `ftw_fields_cache.geojson` remains in the repo dormant.
 
-The full partition is too large to scan per app rerun. Build the local
-cache once, then place it next to `app.py`:
-
-```bash
-pip install duckdb shapely
-python scripts/prepare_ftw_cache.py --bbox MIN_LON MIN_LAT MAX_LON MAX_LAT
-# writes ftw_fields_cache.geojson
-```
-
-Until that cache exists, the field-boundary layer shows a plain
-"not prepared yet" message. Drawn-boundary scanning works regardless.
-UPI lookup is location-only until parcel geometry is stored.
-
-Official cadastral parcels (Rwanda NLA) are **not** used: licence/
-permission for redistribution has not been established.
+Note: on 2026-12-21 the LAIS query endpoint returned HTTP 500 for all
+query variants tested while layer metadata responded normally, so live
+parcel display depends on that service recovering.
 
 ## Method notes & limitations
 
