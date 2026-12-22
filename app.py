@@ -12,6 +12,7 @@ import ee
 import folium
 import pandas as pd
 import streamlit as st
+from branca.element import MacroElement, Template
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 from supabase import create_client, Client
@@ -19,7 +20,7 @@ from supabase import create_client, Client
 from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PROVINCES, age_phrase, confidence_level,
     coverage_key, label as _label, province_of_district,
-    search_places, verdict_keys,
+    verdict_keys,
 )
 
 
@@ -198,57 +199,6 @@ def fetch_cell_villages(district: str, sector: str, cell: str) -> tuple[list[dic
             "name spelling may differ in the NISR layer. Cell-level results still work."
         )
     return villages, ""
-
-
-@st.cache_data(show_spinner=False, ttl=86400)
-def fetch_village_search(query: str) -> tuple[list[dict], str]:
-    """Village-name matches from NISR, attributes only and capped.
-
-    The boundary index has no villages and the full village dataset is
-    not redistributed, so quick search queries the live service by name
-    (max 25 rows, no geometry). Only rows whose district/sector/cell
-    path exists in boundary_index.json are returned, so selecting one
-    always lands on a valid guided-picker location.
-    """
-    cleaned = "".join(c for c in query if c not in "%_\\").strip()
-    if len(cleaned) < 3:
-        return [], ""
-    where = f"UPPER(village) LIKE UPPER('%{cleaned.replace(chr(39), chr(39)*2)}%')"
-    params = {
-        "where": where,
-        "outFields": "district,sector,cell,village,village_id",
-        "returnGeometry": "false",
-        "orderByFields": "village,district,sector,cell",
-        "resultRecordCount": 25,
-        "f": "json",
-    }
-    url = VILLAGE_SERVICE_URL + "?" + urllib.parse.urlencode(params)
-    try:
-        request = urllib.request.Request(
-            url, headers={"User-Agent": "AgriScan-Rwanda/1.0"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        logger.warning("Village search failed for %r: %s", query, exc)
-        return [], "Village search unavailable; district/sector/cell search still works."
-    if "error" in payload:
-        return [], "Village search unavailable; district/sector/cell search still works."
-    records = []
-    for feature in payload.get("features", []):
-        props = feature.get("attributes") or feature.get("properties") or {}
-        district, sector, cell = props.get("district"), props.get("sector"), props.get("cell")
-        if sector not in DISTRICT_SECTORS.get(district, []):
-            continue
-        if cell not in SECTOR_CELLS.get(f"{district}|{sector}", []):
-            continue
-        if not props.get("village"):
-            continue
-        records.append({
-            "district": district, "sector": sector, "cell": cell,
-            "village": props["village"],
-            "village_id": str(props.get("village_id", "")),
-        })
-    return records, ""
 
 
 SEVERE_STRESS_ZSCORE = -1.0 
@@ -1828,58 +1778,26 @@ def _auto_confirm_village() -> None:
         village)
 
 
-def _apply_place_result(result: dict) -> None:
-    """Quick-search tap: set the full location and go to results."""
-    district = result["district"]
-    province = province_of_district(district)
-    if province:
-        st.session_state["ui_province"] = province
-    st.session_state["ui_district"] = district
-    st.session_state["ui_sector"] = result.get("sector") or "All Sectors"
-    st.session_state["ui_cell"] = result.get("cell") or "All Cells"
-    if result.get("village"):
-        # Picker resolves name/id to its (possibly disambiguated) label.
-        st.session_state["_pending_village"] = {
-            "name": result["village"], "id": result.get("village_id")}
-        st.session_state["ui_village"] = result["village"]
-    else:
-        st.session_state.pop("_pending_village", None)
-        st.session_state["ui_village"] = "All Villages"
-    st.session_state["location_confirmed"] = True
-    _save_location_to_url(district, result.get("sector"),
-                          result.get("cell"), result.get("village"))
-    st.rerun()
+class _FlyToVillage(MacroElement):
+    """Leaflet flyToBounds: the user sees the map zoom in to the village.
 
+    Folium has no flyTo API (fit_bounds is an instant setView), so this
+    small MacroElement emits the Leaflet call directly. Added only on
+    the first render for a newly selected village; later reruns start
+    from the saved centre/zoom, so clicks never re-trigger the flight.
+    """
 
-def _quick_search(key_prefix: str) -> None:
-    """Umujyanama-style quick search: type a place, tap, jump there."""
-    st.markdown("#### " + _t("search_heading"))
-    st.caption(_t("search_help"))
-    query = st.text_input(
-        _t("search_heading"), key=f"{key_prefix}_place_search",
-        placeholder=_t("search_placeholder"),
-        label_visibility="collapsed")
-    query = (query or "").strip()
-    if not query:
-        return
-    if len(query) < 3:
-        st.caption(_t("search_min_chars"))
-        return
-    village_records, village_error = fetch_village_search(query)
-    results = search_places(query, DISTRICT_SECTORS, SECTOR_CELLS,
-                            village_records, limit=12)
-    if village_error:
-        st.caption(village_error)
-    if not results:
-        st.caption(_t("search_no_results"))
-        return
-    level_icons = {"village": "🏡", "cell": "📍", "sector": "📍",
-                   "district": "📍"}
-    for index, result in enumerate(results):
-        label = f"{level_icons[result['level']]} {result['path']}"
-        if st.button(label, key=f"{key_prefix}_place_result_{index}",
-                     use_container_width=True):
-            _apply_place_result(result)
+    def __init__(self, bounds, max_zoom: int = 16, duration: float = 1.6):
+        super().__init__()
+        self._template = Template(
+            "{% macro script(this, kwargs) %}"
+            f"setTimeout(function() {{"
+            f"  {{{{ this._parent.get_name() }}}}.flyToBounds("
+            f"    {bounds!r},"
+            f"    {{padding: [30, 30], maxZoom: {max_zoom},"
+            f"     duration: {duration}}});"
+            f"}}, 350);"
+            "{% endmacro %}")
 
 
 def _location_picker(auto_confirm_village: bool = False):
@@ -2042,7 +1960,6 @@ def main() -> None:
     if not st.session_state.get("location_confirmed"):
         st.subheader(_t("welcome_heading"))
         st.markdown(_t("welcome_help"))
-        _quick_search("landing")
         (_d, _s, _c, _v, _vid, _cv) = _location_picker(
             auto_confirm_village=True)
         st.markdown("#### " + _t("upi_heading"))
@@ -2069,7 +1986,6 @@ def main() -> None:
     with tab_place:
         st.subheader(_t("guided_heading"))
         st.markdown(_t("guided_help"))
-        _quick_search("aho")
         (district, sector, cell, village, village_id,
          cell_villages) = _location_picker()
         _save_location_to_url(district, sector, cell, village)
@@ -2282,7 +2198,32 @@ def main() -> None:
             st.session_state.pop("map_zoom", None)
         saved_center = st.session_state.get("map_center") or map_center
         saved_zoom = st.session_state.get("map_zoom") or zoom_level
+        # Animated zoom to the village: start wider, then Leaflet
+        # flyToBounds (below) zooms in visibly. Only on the first
+        # render for this village; saved centre/zoom are preset to the
+        # village so later reruns/clicks start there, not re-fly.
+        _village_bounds = None
+        _fly_to_village = False
+        if village_id and roi_geojson:
+            _vb = _feature_bbox({"geometry": roi_geojson})
+            if _vb:
+                _village_bounds = [[_vb[1], _vb[0]], [_vb[3], _vb[2]]]
+        if _village_bounds and st.session_state.get(
+                "flown_to_location_key") != location_key:
+            _fly_to_village = True
+            st.session_state["flown_to_location_key"] = location_key
+            saved_center = map_center
+            saved_zoom = 12
+            st.session_state["map_center"] = map_center
+            st.session_state["map_zoom"] = 15
         fmap = folium.Map(location=saved_center, zoom_start=saved_zoom, tiles="OpenStreetMap")
+        if _fly_to_village:
+            fmap.add_child(_FlyToVillage(_village_bounds))
+            # Fallback if streamlit-folium drops the custom JS: still
+            # land framed on the village bounds (Leaflet animates
+            # fitBounds where the frontend supports it).
+            fmap.fit_bounds(_village_bounds, padding=(30, 30),
+                            max_zoom=16)
         folium.TileLayer(
             tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
             attr="Google",

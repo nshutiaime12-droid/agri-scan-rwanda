@@ -95,40 +95,6 @@ class ProvinceTests(unittest.TestCase):
         for key in ("tab_home", "tab_place", "tab_officer", "province",
                     "guided_heading", "no_account", "map_heading",
                     "upi_heading", "welcome_heading", "welcome_help",
-                    "welcome_upi_help", "see_crops", "change_location",
-                    "search_heading", "search_help", "search_placeholder",
-                    "search_no_results", "search_min_chars"):
+                    "welcome_upi_help", "see_crops", "change_location"):
             self.assertIn(key, UI.LABELS["rw"])
             self.assertIn(key, UI.LABELS["en"])
-
-
-class SearchPlacesTests(unittest.TestCase):
-    INDEX = json.loads((ROOT / "boundary_index.json").read_text())
-
-    def search(self, query, villages=()):
-        return UI.search_places(query, self.INDEX["district_sectors"],
-                                self.INDEX["sector_cells"], villages)
-
-    def test_sector_result_has_full_path(self):
-        results = self.search("gashora")
-        self.assertTrue(any(r["level"] == "sector"
-                            and r["path"] == "Gashora › Bugesera"
-                            for r in results))
-
-    def test_duplicate_names_disambiguated_by_path(self):
-        results = self.search("remera")
-        paths = [r["path"] for r in results]
-        self.assertGreater(len(paths), 1)
-        self.assertEqual(len(paths), len(set(paths)))
-
-    def test_village_record_included_and_ranked(self):
-        villages = [{"district": "Bugesera", "sector": "Gashora",
-                     "cell": "Kagomasi", "village": "Kagomasi",
-                     "village_id": "123"}]
-        results = self.search("kagomasi", villages)
-        self.assertEqual(results[0]["level"], "village")
-        self.assertEqual(results[0]["path"],
-                         "Kagomasi › Kagomasi › Gashora › Bugesera")
-
-    def test_short_query_returns_nothing(self):
-        self.assertEqual(self.search("ga"), [])
