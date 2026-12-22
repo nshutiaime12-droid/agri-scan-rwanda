@@ -50,6 +50,10 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history so the commit step can rebase onto latest main
+          # if main advanced during a long precompute run.
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -84,6 +88,18 @@ jobs:
           fi
           python scripts/precompute_watchlists.py "${args[@]}"
 
+      # Back up the computed file before trying to commit it, so a push
+      # failure can never again discard hours of computation. Runs even
+      # if precompute failed/timed out partway (partial progress).
+      - name: Back up computed watchlists (artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: precomputed-watchlists-${{ github.run_id }}-${{ github.run_attempt }}
+          path: precomputed_watchlists.json
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Commit updated watchlists (keeps partial progress)
         if: always()
         run: |
@@ -98,5 +114,32 @@ jobs:
             echo "Watchlists unchanged; nothing to commit."
           else
             git commit -m "chore: update precomputed watchlists"
-            git push
+            # main may have advanced during the (possibly hours-long)
+            # precompute, so a bare push can be rejected as
+            # non-fast-forward. Fetch, rebase onto latest main, and
+            # retry the push a bounded number of times. The computed
+            # file is already saved as a run artifact above, so failing
+            # here no longer loses the computation.
+            pushed=false
+            for attempt in 1 2 3; do
+              echo "Push attempt $attempt/3: fetching latest main and rebasing..."
+              git fetch origin main
+              if ! git rebase origin/main; then
+                git rebase --abort || true
+                echo "::error::Rebase onto origin/main conflicted. Computed watchlists are saved in this run's artifact; resolve manually from there."
+                exit 1
+              fi
+              if git push origin HEAD:main; then
+                pushed=true
+                break
+              fi
+              echo "Push attempt $attempt failed."
+              if [ "$attempt" -lt 3 ]; then
+                sleep 10
+              fi
+            done
+            if [ "$pushed" != "true" ]; then
+              echo "::error::Could not push updated watchlists after 3 attempts. Computed watchlists are saved in this run's artifact."
+              exit 1
+            fi
           fi
