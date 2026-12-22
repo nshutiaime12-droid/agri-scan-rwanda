@@ -34,15 +34,8 @@ def _t(key: str) -> str:
 
 
 # Free basemaps only — explicit tile URLs, no API key required.
-# (Named Folium presets / Google tiles can render "API key required"
-# placeholder tiles depending on provider/version.)
-_CARTO_LIGHT_TILES = (
-    "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png")
-_CARTO_LABELS_TILES = (
-    "https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png")
-_CARTO_ATTR = ('&copy; <a href="https://www.openstreetmap.org/copyright">'
-               'OpenStreetMap</a> contributors &copy; '
-               '<a href="https://carto.com/attributions">CARTO</a>')
+# Some basemap providers watermark browser tiles with
+# "API KEY REQUIRED" (verified live 23 Dec 2026); OSM/Esri only.
 _OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 _OSM_ATTR = ('&copy; <a href="https://www.openstreetmap.org/copyright">'
              'OpenStreetMap</a> contributors')
@@ -1878,7 +1871,7 @@ def _render_landing_map() -> None:
                 "fillOpacity": 0.35}
 
     fmap = folium.Map(location=[-1.94, 29.87], zoom_start=8,
-                      tiles=_CARTO_LIGHT_TILES, attr=_CARTO_ATTR,
+                      tiles=_OSM_TILES, attr=_OSM_ATTR,
                       zoom_control=False)
     folium.GeoJson(
         data, name="Rwanda provinces", style_function=_style,
@@ -2410,12 +2403,6 @@ def main() -> None:
             tiles=_ESRI_IMAGERY_TILES,
             attr=_ESRI_ATTR,
             name="Satellite (Esri World Imagery)",
-        ).add_to(fmap)
-        folium.TileLayer(
-            tiles=_CARTO_LABELS_TILES,
-            attr=_CARTO_ATTR,
-            name="Place labels (CARTO)",
-            overlay=True,
         ).add_to(fmap)
 
         try:
