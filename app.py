@@ -33,6 +33,26 @@ def _t(key: str) -> str:
     return _label(_lang(), key)
 
 
+# Free basemaps only — explicit tile URLs, no API key required.
+# (Named Folium presets / Google tiles can render "API key required"
+# placeholder tiles depending on provider/version.)
+_CARTO_LIGHT_TILES = (
+    "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png")
+_CARTO_LABELS_TILES = (
+    "https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png")
+_CARTO_ATTR = ('&copy; <a href="https://www.openstreetmap.org/copyright">'
+               'OpenStreetMap</a> contributors &copy; '
+               '<a href="https://carto.com/attributions">CARTO</a>')
+_OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+_OSM_ATTR = ('&copy; <a href="https://www.openstreetmap.org/copyright">'
+             'OpenStreetMap</a> contributors')
+_ESRI_IMAGERY_TILES = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/"
+    "World_Imagery/MapServer/tile/{z}/{y}/{x}")
+_ESRI_ATTR = ("Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar "
+              "Geographics, and the GIS User Community")
+
+
 # Clean, calm theme: our own card/chip markup only (no deep styling of
 # Streamlit internals, whose class names change between versions).
 _THEME_CSS = """
@@ -1858,7 +1878,8 @@ def _render_landing_map() -> None:
                 "fillOpacity": 0.35}
 
     fmap = folium.Map(location=[-1.94, 29.87], zoom_start=8,
-                      tiles="CartoDB positron", zoom_control=False)
+                      tiles=_CARTO_LIGHT_TILES, attr=_CARTO_ATTR,
+                      zoom_control=False)
     folium.GeoJson(
         data, name="Rwanda provinces", style_function=_style,
         tooltip=folium.GeoJsonTooltip(fields=["district"],
@@ -2376,7 +2397,8 @@ def main() -> None:
             saved_zoom = 12
             st.session_state["map_center"] = map_center
             st.session_state["map_zoom"] = 15
-        fmap = folium.Map(location=saved_center, zoom_start=saved_zoom, tiles="OpenStreetMap")
+        fmap = folium.Map(location=saved_center, zoom_start=saved_zoom,
+                          tiles=_OSM_TILES, attr=_OSM_ATTR)
         if _fly_to_village:
             fmap.add_child(_FlyToVillage(_village_bounds))
             # Fallback if streamlit-folium drops the custom JS: still
@@ -2385,9 +2407,15 @@ def main() -> None:
             fmap.fit_bounds(_village_bounds, padding=(30, 30),
                             max_zoom=16)
         folium.TileLayer(
-            tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-            attr="Google",
-            name="Google Satellite Hybrid",
+            tiles=_ESRI_IMAGERY_TILES,
+            attr=_ESRI_ATTR,
+            name="Satellite (Esri World Imagery)",
+        ).add_to(fmap)
+        folium.TileLayer(
+            tiles=_CARTO_LABELS_TILES,
+            attr=_CARTO_ATTR,
+            name="Place labels (CARTO)",
+            overlay=True,
         ).add_to(fmap)
 
         try:
