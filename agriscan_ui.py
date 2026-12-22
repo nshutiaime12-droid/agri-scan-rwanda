@@ -412,9 +412,9 @@ def landing_map_features(sector_geometries: dict,
 # precomputed_watchlists.json carries cell-level rows per sector, computed
 # weekly. Aggregating those rows gives an instant, honest summary for a
 # cell / sector / district while the live Earth Engine calculation runs;
-# the live result then replaces it. Village level has no precomputed
-# rows, so it returns None rather than borrowing cell numbers and
-# labelling them as the village's.
+# the live result then replaces it. Village level: a village row if
+# precomputed, else the parent CELL row clearly scoped as cell-level
+# (never labelled as the village's own numbers).
 
 def _parse_iso(value):
     from datetime import datetime, timezone
@@ -429,6 +429,7 @@ def _parse_iso(value):
 def precomputed_summary(entries: dict, district: str, sector: str,
                         cell: str | None = None,
                         village_id: str | None = None,
+                        village_name: str | None = None,
                         max_age_days: int = 7, now=None) -> dict | None:
     """Aggregate fresh precomputed rows for the selected place, or None.
 
@@ -439,7 +440,7 @@ def precomputed_summary(entries: dict, district: str, sector: str,
     or malformed data returns None -- the live path then stands alone.
     """
     from datetime import datetime, timedelta, timezone
-    if village_id or not isinstance(entries, dict) or not entries:
+    if not isinstance(entries, dict) or not entries:
         return None
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=max_age_days)
@@ -452,7 +453,21 @@ def precomputed_summary(entries: dict, district: str, sector: str,
     rows: list[dict] = []
     computed_ats, starts, ends = [], [], []
     coverage = ""
-    if sector and sector != "All Sectors":
+    scope = "sector"
+    if village_id and sector and sector != "All Sectors" and cell:
+        vent = entries.get(f"{district}|{sector}|{cell}")
+        vcomputed = _fresh(vent) if vent else None
+        if vcomputed and vent.get("rows"):
+            vrows = [r for r in vent["rows"]
+                     if (village_name and r.get("name") == village_name)
+                     or (village_id and str(r.get("village_id") or "") == str(village_id))]
+            if vrows:
+                rows, coverage, scope = vrows, f"village {village_name or ''}".strip(), "village"
+                computed_ats, starts, ends = [vcomputed], [vent.get("window_start")], [vent.get("window_end")]
+        # else fall through to parent-cell row below, scoped as cell
+    if rows:
+        pass
+    elif sector and sector != "All Sectors":
         entry = entries.get(f"{district}|{sector}")
         computed = _fresh(entry) if entry else None
         if not computed or not entry.get("rows"):
@@ -462,9 +477,11 @@ def precomputed_summary(entries: dict, district: str, sector: str,
             if not rows:
                 return None
             coverage = f"cell {cell}"
+            scope = "cell_parent" if village_id else "cell"
         else:
             rows = list(entry["rows"])
             coverage = f"{len(rows)} cells"
+            scope = "sector"
         computed_ats = [computed]
         starts = [entry.get("window_start")]
         ends = [entry.get("window_end")]
@@ -481,6 +498,7 @@ def precomputed_summary(entries: dict, district: str, sector: str,
             starts.append(entry.get("window_start"))
             ends.append(entry.get("window_end"))
         coverage = f"{len(fresh)} of {len(district_entries)} sectors"
+        scope = "district"
     try:
         stress_km2 = round(sum(float(r["stress_km2"]) for r in rows), 2)
         total_km2 = round(sum(float(r["total_km2"]) for r in rows), 2)
@@ -498,4 +516,5 @@ def precomputed_summary(entries: dict, district: str, sector: str,
         "window_start": min(s for s in starts if s),
         "window_end": max(e for e in ends if e),
         "coverage": coverage,
+        "scope": scope,
     }

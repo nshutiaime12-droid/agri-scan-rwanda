@@ -592,7 +592,7 @@ def _precompute_villages(ee, dgeom, district, sector, cell, start, end,
             continue
         pct = (round(stats["stress_km2"] / stats["total_km2"] * 100, 1)
                if stats["total_km2"] > 0 else 0.0)
-        rows.append({"name": v["name"], "stress_pct": pct, **stats})
+        rows.append({"name": v["name"], "village_id": v.get("village_id", ""), "stress_pct": pct, **stats})
     if rows:
         entries[key] = {
             "level": "villages", "district": district, "sector": sector,

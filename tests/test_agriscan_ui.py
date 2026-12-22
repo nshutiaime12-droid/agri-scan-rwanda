@@ -180,10 +180,28 @@ class PrecomputedSummaryTests(unittest.TestCase):
         self.assertEqual(district["coverage"], "2 of 2 sectors")
         self.assertAlmostEqual(district["total_km2"], 18.4)
 
-    def test_village_and_stale_return_none(self):
-        self.assertIsNone(UI.precomputed_summary(
+    def test_village_falls_back_to_parent_cell_scoped(self):
+        out = UI.precomputed_summary(
             self.ENTRIES, "Bugesera", "Gashora", cell="Mwendo",
-            village_id="123", now=self._now()))
+            village_id="123", village_name="Rugarama", now=self._now())
+        self.assertEqual(out["scope"], "cell_parent")
+        self.assertEqual(out["coverage"], "cell Mwendo")
+        self.assertEqual(out["stress_pct"], 64.4)
+
+    def test_village_row_when_precomputed(self):
+        entries = dict(self.ENTRIES)
+        entries["Bugesera|Gashora|Mwendo"] = {
+            "computed_at": "2026-12-22T08:08:15+00:00",
+            "window_start": "2026-10-01", "window_end": "2026-12-21",
+            "rows": [{"name": "Rugarama", "village_id": "123",
+                      "stress_km2": 0.5, "total_km2": 1.0, "n_images": 2}]}
+        out = UI.precomputed_summary(
+            entries, "Bugesera", "Gashora", cell="Mwendo",
+            village_id="123", village_name="Rugarama", now=self._now())
+        self.assertEqual(out["scope"], "village")
+        self.assertEqual(out["stress_pct"], 50.0)
+
+    def test_stale_returns_none(self):
         from datetime import datetime, timezone
         stale = datetime(2027, 1, 15, tzinfo=timezone.utc)
         self.assertIsNone(UI.precomputed_summary(

@@ -548,7 +548,7 @@ def compute_ndvi_anomaly(
 
     # Baseline NDVI mean (for display)
     baseline_stats = mean_img.select("NDVI").reduceRegion(
-        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8,
+        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8, tileScale=4,
     )
 
     # Current NDVI and NDMI medians
@@ -585,10 +585,8 @@ def compute_ndvi_anomaly(
             return (img.select(["NDVI", "NDMI"]).addBands(obs)
                     .updateMask(combined_mask))
 
-        if _recent.size().getInfo() == 0:
-            raise ValueError(
-                f"no Sentinel-2 scenes in the last "
-                f"{LATEST_CLEAR_WINDOW_DAYS} days")
+        # No size().getInfo() round-trip: an empty recent collection
+        # fails the batched stats below and is caught, seasonal stands.
         _mosaic = _recent.map(_prep).sort("system:time_start").mosaic()
         _end_ms = int(datetime(end.year, end.month, end.day,
                                tzinfo=timezone.utc).timestamp() * 1000)
@@ -630,7 +628,7 @@ def compute_ndvi_anomaly(
     ndmi_baseline_mean = mean_img.select("NDMI")
     ndmi_anomaly_img   = current_ndmi.subtract(ndmi_baseline_mean).clip(roi)
     ndmi_stats = ndmi_anomaly_img.reduceRegion(  # already cropland-masked via inputs
-        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8
+        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8, tileScale=4
     )
 
     # Stressed area
@@ -659,6 +657,14 @@ def _summary_cache() -> dict:
     """Process-wide summary cache (cache_resource: holds live EE image
     objects, which cache_data cannot pickle reliably)."""
     return {}
+
+
+def peek_anomaly_summary(district, sector, cell, village_id, start_str, end_str,
+                         version="v2-latest-clear"):
+    """Cached summary or None, WITHOUT computing (map-first render)."""
+    key = (district, sector, cell, village_id, start_str, end_str, version)
+    hit = _summary_cache().get(key)
+    return hit[1] if hit and time.time() - hit[0] < 21600 else None
 
 
 def get_anomaly_summary(
@@ -2179,17 +2185,20 @@ def main() -> None:
         # Instant precomputed summary (fast path): fresh weekly rows
         # aggregated for this cell/sector/district render immediately,
         # clearly labelled with computed date/window/source, while the
-        # live Earth Engine calculation below runs and then replaces
-        # this card. Village level has no precomputed rows -> no card,
-        # never cell numbers dressed as village numbers.
+        # live Earth Engine calculation runs AFTER the map renders and
+        # then replaces this card. Village: village row if precomputed,
+        # else parent-cell row clearly labelled cell-level.
         _fast_slot = st.empty()
         _fast = precomputed_summary(
             (_load_precomputed_watchlists().get("entries") or {}),
-            district, sector, cell, village_id,
+            district, sector, cell, village_id, village_name=village,
             max_age_days=PRECOMPUTED_MAX_AGE_DAYS)
         if _fast:
-            _fast_label = village or cell or (
-                sector if sector != "All Sectors" else district)
+            _scope = _fast.get("scope")
+            _fast_label = (f"{cell} cell (parent of {village})"
+                           if _scope == "cell_parent"
+                           else village or cell or (
+                               sector if sector != "All Sectors" else district))
             _fast_slot.markdown(
                 '<div class="ag-verdict">'
                 f"<h3>⚡ {html.escape(str(_fast_label))} — "
@@ -2200,7 +2209,7 @@ def main() -> None:
                 f"<p>Precomputed {_fast['computed_at']} · window "
                 f"{_fast['window_start']} → {_fast['window_end']} · "
                 "source: weekly precompute (Sentinel-2 NDVI z-score). "
-                "Live calculation loading below will replace this.</p>"
+                "Live village calculation loading below will replace this.</p>"
                 "</div>", unsafe_allow_html=True)
         try:
             roi, is_sector_mode = build_roi(district, sector, cell, village_id)
@@ -2211,58 +2220,6 @@ def main() -> None:
         wet            = _is_wet_season(start_date, end_date)
         season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
         season_display = _t("wet_season") if wet else _t("dry_season")
-
-        _t0 = time.perf_counter()
-        with st.spinner("Computing geospatial indicators..."):
-            # Cached summary: identical location+dates reuse baseline/stats
-            # instead of recomputing on every rerun (map clicks included).
-            summary = get_anomaly_summary(
-                district, sector, cell, village_id,
-                str(start_date), str(end_date))
-            ndvi_anomaly = summary["z_image"]
-            stress_km2 = summary["stress_km2"]
-            baseline_mean = summary["baseline_mean"]
-            ndmi_mean = summary["ndmi_mean"]
-            n_images = summary["n_images"]
-            clear_info = summary.get("clear_info")
-            summary_scale = summary["scale"]
-            total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
-            stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
-            # Optional layers are lazy: EE graphs built only when toggled.
-            rain_anomaly = compute_rain_anomaly(roi, start_date, end_date) if show_rain else None
-            soc_layer = get_soc_layer(roi) if show_soc else None
-            # Rain stats feed the evidence panel, so they are always shown --
-            # but cached per location+dates. SOC is computed only when its
-            # layer is on; otherwise CSV honestly says "not computed".
-            rain_pct, rain_label = get_rain_stats(
-                district, sector, cell, village_id,
-                str(start_date), str(end_date))
-            if show_soc:
-                soc_val, soc_label = get_soc_stats(district, sector, cell, village_id)
-            else:
-                soc_val, soc_label = None, "— enable SOC layer"
-        _elapsed = time.perf_counter() - _t0
-        if _fast:
-            _fast_slot.empty()
-            st.caption(
-                f"⚡ Instant card above was precomputed "
-                f"{_fast['computed_at']} (window {_fast['window_start']} "
-                f"→ {_fast['window_end']}); live result below uses your "
-                f"selected dates {start_date} → {end_date}.")
-        st.caption(
-            f"Summary areas at {summary_scale} m scale (district 30 m / "
-            f"sector 20 m / cell & village 10 m; stressed and total use the "
-            f"same scale). Indicators ready in {_elapsed:.1f}s "
-            f"({'cached' if _elapsed < 2 else 'computed'}; first load for a "
-            f"new area/date range is slower)."
-        )
-
-        if ndvi_anomaly is None or n_images == 0:
-            st.warning(
-                "No Sentinel-2 scenes in the selected date range for this area "
-                "(scene cloud cover < 30%). Widen the date range; no stress "
-                "statistics are shown for an empty window."
-            )
 
         # UPI / Parcel Lookup: LAIS geometry by UPI in the selected district
         map_center = [-1.9403, 29.8739]
@@ -2317,47 +2274,12 @@ def main() -> None:
                 f"<b>{html.escape(str(c))}</b>" for c in _crumbs)
             + "</div>", unsafe_allow_html=True)
 
-        # Verdict card FIRST (step 1): plain-language summary before any
-        # technical numbers. Same thresholds as the advisory below.
-        _vkey, _akey, _vcolour = verdict_keys(stress_pct, n_images)
-        _ci = clear_info if isinstance(clear_info, dict) else {}
-        _level = confidence_level(
-            n_images, _ci.get("median_age_days"), _ci.get("coverage_pct"))
-        _chips = [
-            f"{location_label} · {season_display}",
-            f"{stress_pct}% {_t('stressed_share')}",
-            f"{_t('confidence')}: {_t('confidence_' + _level)} "
-            f"({n_images} {_t('images')})",
-        ]
-        _age = age_phrase(_lang(), _ci.get("median_age_days"))
-        if _age:
-            _chips.append(f"{_t('last_clear')}: {_age}")
-        if _ci.get("coverage_pct") is not None:
-            _chips.append(
-                f"{_ci['coverage_pct']}% {_t('clear_coverage')}")
-        st.markdown(
-            f'<div class="ag-verdict" style="border-left-color:{_vcolour}">'
-            f"<h3>{html.escape(_t('verdict_heading'))} — "
-            f"{html.escape(str(location_label))}</h3>"
-            f"<p><b>{html.escape(_t(_vkey))}</b></p>"
-            f"<p>{html.escape(_t(_akey))}</p>"
-            + "".join(f'<span class="ag-chip">{html.escape(c)}</span>'
-                      for c in _chips)
-            + "</div>",
-            unsafe_allow_html=True)
-        if _ci.get("error"):
-            st.caption(
-                "Latest-clear cloud-gap fill unavailable this run "
-                f"({_ci['error']}); seasonal composite shown as before.")
-        elif _ci:
-            st.caption(
-                f"Cloud gaps: pixels the seasonal composite could not see "
-                f"are filled from the most recent clear Sentinel-2 view "
-                f"within {_ci.get('window_days')} days (real observations, "
-                f"never interpolated); age/coverage above. / Ibicu: "
-                f"ibyihishwe byuzuzwa n'ifoto iheruka igaragara neza.")
-
-
+        _verdict_slot = st.empty()
+        _peek = peek_anomaly_summary(district, sector, cell, village_id,
+                                     str(start_date), str(end_date))
+        ndvi_anomaly = _peek["z_image"] if _peek else None
+        rain_anomaly = soc_layer = None
+        _map_had_ndvi = ndvi_anomaly is not None
         st.subheader(_t("map_heading"))
         st.markdown(_t("map_help"))
 
@@ -2553,6 +2475,104 @@ def main() -> None:
         # tab) -- the main "feels slow" cost. Clicks/drawings still
         # rerun; the map may then recentre on the selected place.
 
+        _t0 = time.perf_counter()
+        with st.spinner("Computing geospatial indicators..."):
+            # Cached summary: identical location+dates reuse baseline/stats
+            # instead of recomputing on every rerun (map clicks included).
+            summary = get_anomaly_summary(
+                district, sector, cell, village_id,
+                str(start_date), str(end_date))
+            ndvi_anomaly = summary["z_image"]
+            stress_km2 = summary["stress_km2"]
+            baseline_mean = summary["baseline_mean"]
+            ndmi_mean = summary["ndmi_mean"]
+            n_images = summary["n_images"]
+            clear_info = summary.get("clear_info")
+            summary_scale = summary["scale"]
+            total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
+            stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
+            # Optional layers are lazy: EE graphs built only when toggled.
+            rain_anomaly = compute_rain_anomaly(roi, start_date, end_date) if show_rain else None
+            soc_layer = get_soc_layer(roi) if show_soc else None
+            # Rain stats feed the evidence panel, so they are always shown --
+            # but cached per location+dates. SOC is computed only when its
+            # layer is on; otherwise CSV honestly says "not computed".
+            rain_pct, rain_label = get_rain_stats(
+                district, sector, cell, village_id,
+                str(start_date), str(end_date))
+            if show_soc:
+                soc_val, soc_label = get_soc_stats(district, sector, cell, village_id)
+            else:
+                soc_val, soc_label = None, "— enable SOC layer"
+        _elapsed = time.perf_counter() - _t0
+        if _fast:
+            _fast_slot.empty()
+            st.caption(
+                f"⚡ Instant card above was precomputed "
+                f"{_fast['computed_at']} (window {_fast['window_start']} "
+                f"→ {_fast['window_end']}); live result below uses your "
+                f"selected dates {start_date} → {end_date}.")
+        st.caption(
+            f"Summary areas at {summary_scale} m scale (district 30 m / "
+            f"sector 20 m / cell & village 10 m; stressed and total use the "
+            f"same scale). Indicators ready in {_elapsed:.1f}s "
+            f"({'cached' if _elapsed < 2 else 'computed'}; first load for a "
+            f"new area/date range is slower)."
+        )
+
+        if ndvi_anomaly is None or n_images == 0:
+            st.warning(
+                "No Sentinel-2 scenes in the selected date range for this area "
+                "(scene cloud cover < 30%). Widen the date range; no stress "
+                "statistics are shown for an empty window."
+            )
+
+        # Verdict card FIRST (step 1): plain-language summary before any
+        # technical numbers. Same thresholds as the advisory below.
+        _vkey, _akey, _vcolour = verdict_keys(stress_pct, n_images)
+        _ci = clear_info if isinstance(clear_info, dict) else {}
+        _level = confidence_level(
+            n_images, _ci.get("median_age_days"), _ci.get("coverage_pct"))
+        _chips = [
+            f"{location_label} · {season_display}",
+            f"{stress_pct}% {_t('stressed_share')}",
+            f"{_t('confidence')}: {_t('confidence_' + _level)} "
+            f"({n_images} {_t('images')})",
+        ]
+        _age = age_phrase(_lang(), _ci.get("median_age_days"))
+        if _age:
+            _chips.append(f"{_t('last_clear')}: {_age}")
+        if _ci.get("coverage_pct") is not None:
+            _chips.append(
+                f"{_ci['coverage_pct']}% {_t('clear_coverage')}")
+        _verdict_slot.markdown(
+            f'<div class="ag-verdict" style="border-left-color:{_vcolour}">'
+            f"<h3>{html.escape(_t('verdict_heading'))} — "
+            f"{html.escape(str(location_label))}</h3>"
+            f"<p><b>{html.escape(_t(_vkey))}</b></p>"
+            f"<p>{html.escape(_t(_akey))}</p>"
+            + "".join(f'<span class="ag-chip">{html.escape(c)}</span>'
+                      for c in _chips)
+            + "</div>",
+            unsafe_allow_html=True)
+        if _ci.get("error"):
+            st.caption(
+                "Latest-clear cloud-gap fill unavailable this run "
+                f"({_ci['error']}); seasonal composite shown as before.")
+        elif _ci:
+            st.caption(
+                f"Cloud gaps: pixels the seasonal composite could not see "
+                f"are filled from the most recent clear Sentinel-2 view "
+                f"within {_ci.get('window_days')} days (real observations, "
+                f"never interpolated); age/coverage above. / Ibicu: "
+                f"ibyihishwe byuzuzwa n'ifoto iheruka igaragara neza.")
+
+
+        if show_ndvi and not _map_had_ndvi and ndvi_anomaly is not None:
+            _layer_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}|{start_date}|{end_date}"
+            if st.session_state.get("ndvi_layer_added_for") != _layer_key:
+                st.session_state["ndvi_layer_added_for"] = _layer_key
+                st.rerun()  # cache hit: redraw map with NDVI overlay, no re-fly
         # Click-to-select a parcel (LAIS) or backup predicted field (FTW)
         if show_parcels and parcel_features and map_data and map_data.get("last_clicked"):
             clicked = map_data["last_clicked"]
