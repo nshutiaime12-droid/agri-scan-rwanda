@@ -98,3 +98,95 @@ class ProvinceTests(unittest.TestCase):
                     "welcome_upi_help", "see_crops", "change_location"):
             self.assertIn(key, UI.LABELS["rw"])
             self.assertIn(key, UI.LABELS["en"])
+
+
+class LandingMapTests(unittest.TestCase):
+    def test_simplify_ring_keeps_closed_valid_ring(self):
+        ring = [[float(i), float(i % 3)] for i in range(50)]
+        ring.append(list(ring[0]))
+        out = UI.simplify_ring(ring, tolerance=0.01)
+        self.assertGreaterEqual(len(out), 4)
+        self.assertEqual(out[0], out[-1])
+        self.assertLess(len(out), len(ring))
+
+    def test_landing_features_group_by_district_with_province(self):
+        sectors = {
+            "Bugesera|Gashora": {"type": "Polygon", "coordinates": [[
+                [30.0, -2.0], [30.1, -2.0], [30.1, -2.1], [30.0, -2.1],
+                [30.0, -2.0]]]},
+            "Gasabo|Kacyiru": {"type": "Polygon", "coordinates": [[
+                [30.0, -1.9], [30.1, -1.9], [30.1, -2.0], [30.0, -2.0],
+                [30.0, -1.9]]]},
+            "Nowhere|X": {"type": "Point", "coordinates": [30.0, -2.0]},
+        }
+        fc = UI.landing_map_features(sectors)
+        props = {f["properties"]["district"]: f["properties"]["province"]
+                 for f in fc["features"]}
+        self.assertEqual(props, {"Bugesera": "east", "Gasabo": "kigali"})
+        for f in fc["features"]:
+            self.assertEqual(f["geometry"]["type"], "MultiPolygon")
+
+    def test_committed_landing_geojson_is_small_and_complete(self):
+        path = ROOT / "rwanda_provinces_simplified.geojson"
+        data = json.loads(path.read_text())
+        self.assertEqual(len(data["features"]), 30)
+        self.assertLess(path.stat().st_size, 200_000)
+        provinces = {f["properties"]["province"]
+                     for f in data["features"]}
+        self.assertEqual(provinces, set(UI.PROVINCES))
+
+    def test_apply_and_landing_labels_both_languages(self):
+        for key in ("apply_location", "apply_location_help",
+                    "landing_map_caption"):
+            self.assertIn(key, UI.LABELS["rw"])
+            self.assertIn(key, UI.LABELS["en"])
+
+
+class PrecomputedSummaryTests(unittest.TestCase):
+    ENTRIES = {
+        "Bugesera|Gashora": {
+            "computed_at": "2026-12-22T08:08:15+00:00",
+            "window_start": "2026-10-01", "window_end": "2026-12-21",
+            "rows": [
+                {"name": "Mwendo", "stress_km2": 5.6, "total_km2": 8.7,
+                 "n_images": 1},
+                {"name": "Kagomasi", "stress_km2": 2.0, "total_km2": 4.0,
+                 "n_images": 3},
+            ]},
+        "Bugesera|Juru": {
+            "computed_at": "2026-12-22T08:09:18+00:00",
+            "window_start": "2026-10-01", "window_end": "2026-12-21",
+            "rows": [{"name": "Juru", "stress_km2": 3.7,
+                      "total_km2": 5.7, "n_images": 2}]},
+    }
+
+    def _now(self):
+        from datetime import datetime, timezone
+        return datetime(2026, 12, 23, tzinfo=timezone.utc)
+
+    def test_cell_row(self):
+        out = UI.precomputed_summary(self.ENTRIES, "Bugesera", "Gashora",
+                                     cell="Mwendo", now=self._now())
+        self.assertEqual(out["stress_pct"], 64.4)
+        self.assertEqual(out["computed_at"], "2026-12-22")
+
+    def test_sector_and_district_aggregation(self):
+        sector = UI.precomputed_summary(self.ENTRIES, "Bugesera",
+                                        "Gashora", now=self._now())
+        self.assertEqual(sector["stress_km2"], 7.6)
+        self.assertEqual(sector["n_images"], 1)  # honest minimum
+        district = UI.precomputed_summary(self.ENTRIES, "Bugesera",
+                                          "All Sectors", now=self._now())
+        self.assertEqual(district["coverage"], "2 of 2 sectors")
+        self.assertAlmostEqual(district["total_km2"], 18.4)
+
+    def test_village_and_stale_return_none(self):
+        self.assertIsNone(UI.precomputed_summary(
+            self.ENTRIES, "Bugesera", "Gashora", cell="Mwendo",
+            village_id="123", now=self._now()))
+        from datetime import datetime, timezone
+        stale = datetime(2027, 1, 15, tzinfo=timezone.utc)
+        self.assertIsNone(UI.precomputed_summary(
+            self.ENTRIES, "Bugesera", "Gashora", now=stale))
+        self.assertIsNone(UI.precomputed_summary(
+            {}, "Bugesera", "Gashora", now=self._now()))
