@@ -19,7 +19,7 @@ from supabase import create_client, Client
 from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PROVINCES, age_phrase, confidence_level,
     coverage_key, label as _label, province_of_district,
-    verdict_keys,
+    search_places, verdict_keys,
 )
 
 
@@ -198,6 +198,57 @@ def fetch_cell_villages(district: str, sector: str, cell: str) -> tuple[list[dic
             "name spelling may differ in the NISR layer. Cell-level results still work."
         )
     return villages, ""
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def fetch_village_search(query: str) -> tuple[list[dict], str]:
+    """Village-name matches from NISR, attributes only and capped.
+
+    The boundary index has no villages and the full village dataset is
+    not redistributed, so quick search queries the live service by name
+    (max 25 rows, no geometry). Only rows whose district/sector/cell
+    path exists in boundary_index.json are returned, so selecting one
+    always lands on a valid guided-picker location.
+    """
+    cleaned = "".join(c for c in query if c not in "%_\\").strip()
+    if len(cleaned) < 3:
+        return [], ""
+    where = f"UPPER(village) LIKE UPPER('%{cleaned.replace(chr(39), chr(39)*2)}%')"
+    params = {
+        "where": where,
+        "outFields": "district,sector,cell,village,village_id",
+        "returnGeometry": "false",
+        "orderByFields": "village,district,sector,cell",
+        "resultRecordCount": 25,
+        "f": "json",
+    }
+    url = VILLAGE_SERVICE_URL + "?" + urllib.parse.urlencode(params)
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "AgriScan-Rwanda/1.0"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        logger.warning("Village search failed for %r: %s", query, exc)
+        return [], "Village search unavailable; district/sector/cell search still works."
+    if "error" in payload:
+        return [], "Village search unavailable; district/sector/cell search still works."
+    records = []
+    for feature in payload.get("features", []):
+        props = feature.get("attributes") or feature.get("properties") or {}
+        district, sector, cell = props.get("district"), props.get("sector"), props.get("cell")
+        if sector not in DISTRICT_SECTORS.get(district, []):
+            continue
+        if cell not in SECTOR_CELLS.get(f"{district}|{sector}", []):
+            continue
+        if not props.get("village"):
+            continue
+        records.append({
+            "district": district, "sector": sector, "cell": cell,
+            "village": props["village"],
+            "village_id": str(props.get("village_id", "")),
+        })
+    return records, ""
 
 
 SEVERE_STRESS_ZSCORE = -1.0 
@@ -1741,7 +1792,97 @@ NDVI_LEGEND_HTML = """
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN APP
 # ─────────────────────────────────────────────────────────────────────────────
-def _location_picker():
+def _save_location_to_url(district, sector, cell, village) -> None:
+    """Persist last place in the URL so refresh/return skips the picker."""
+    params = {"district": district}
+    if sector and sector != "All Sectors":
+        params["sector"] = sector
+    if cell:
+        params["cell"] = cell
+    if village:
+        params["village"] = village
+    upi = str(st.session_state.get("upi_input", "")).strip()
+    if upi:
+        params["upi"] = upi
+    if dict(st.query_params) != params:
+        st.query_params.clear()
+        st.query_params.update(params)
+
+
+def _auto_confirm_village() -> None:
+    """Village is the last guided input: choosing it goes straight to
+    the map/results, no extra confirm click. Callback-only, so merely
+    arriving on the picker with a previous village selected (change
+    location) never bounces the user straight back."""
+    selected = st.session_state.get("ui_village")
+    if not selected or selected == "All Villages":
+        return
+    village = st.session_state.get("_village_label_names", {}).get(
+        selected, selected)
+    st.session_state["location_confirmed"] = True
+    _save_location_to_url(
+        st.session_state.get("ui_district"),
+        st.session_state.get("ui_sector"),
+        None if st.session_state.get("ui_cell") == "All Cells"
+        else st.session_state.get("ui_cell"),
+        village)
+
+
+def _apply_place_result(result: dict) -> None:
+    """Quick-search tap: set the full location and go to results."""
+    district = result["district"]
+    province = province_of_district(district)
+    if province:
+        st.session_state["ui_province"] = province
+    st.session_state["ui_district"] = district
+    st.session_state["ui_sector"] = result.get("sector") or "All Sectors"
+    st.session_state["ui_cell"] = result.get("cell") or "All Cells"
+    if result.get("village"):
+        # Picker resolves name/id to its (possibly disambiguated) label.
+        st.session_state["_pending_village"] = {
+            "name": result["village"], "id": result.get("village_id")}
+        st.session_state["ui_village"] = result["village"]
+    else:
+        st.session_state.pop("_pending_village", None)
+        st.session_state["ui_village"] = "All Villages"
+    st.session_state["location_confirmed"] = True
+    _save_location_to_url(district, result.get("sector"),
+                          result.get("cell"), result.get("village"))
+    st.rerun()
+
+
+def _quick_search(key_prefix: str) -> None:
+    """Umujyanama-style quick search: type a place, tap, jump there."""
+    st.markdown("#### " + _t("search_heading"))
+    st.caption(_t("search_help"))
+    query = st.text_input(
+        _t("search_heading"), key=f"{key_prefix}_place_search",
+        placeholder=_t("search_placeholder"),
+        label_visibility="collapsed")
+    query = (query or "").strip()
+    if not query:
+        return
+    if len(query) < 3:
+        st.caption(_t("search_min_chars"))
+        return
+    village_records, village_error = fetch_village_search(query)
+    results = search_places(query, DISTRICT_SECTORS, SECTOR_CELLS,
+                            village_records, limit=12)
+    if village_error:
+        st.caption(village_error)
+    if not results:
+        st.caption(_t("search_no_results"))
+        return
+    level_icons = {"village": "🏡", "cell": "📍", "sector": "📍",
+                   "district": "📍"}
+    for index, result in enumerate(results):
+        label = f"{level_icons[result['level']]} {result['path']}"
+        if st.button(label, key=f"{key_prefix}_place_result_{index}",
+                     use_container_width=True):
+            _apply_place_result(result)
+
+
+def _location_picker(auto_confirm_village: bool = False):
     """Guided Intara → Umudugudu picker (landing + Aho ndi tab).
 
     Rendered once per run in exactly one place, so widget keys are
@@ -1802,12 +1943,25 @@ def _location_picker():
                 for name, v in zip(names, cell_villages)
             ]
             village_options = ["All Villages"] + labels
+            st.session_state["_village_label_names"] = dict(
+                zip(labels, names))
+            pending = st.session_state.pop("_pending_village", None)
+            if pending:
+                match = next(
+                    (label for label, v in zip(labels, cell_villages)
+                     if v["name"] == pending.get("name")
+                     and (not pending.get("id")
+                          or v["village_id"] == pending["id"])), None)
+                if match:
+                    st.session_state["ui_village"] = match
             if st.session_state.get("ui_village") not in village_options:
                 st.session_state["ui_village"] = "All Villages"
             selected_village = st.selectbox(
                 _t("village"), village_options, key="ui_village",
                 format_func=lambda v: _t("all_villages")
                 if v == "All Villages" else v,
+                on_change=_auto_confirm_village
+                if auto_confirm_village else None,
             )
             if selected_village != "All Villages":
                 chosen = cell_villages[labels.index(selected_village)]
@@ -1861,27 +2015,11 @@ def _restore_location_from_url() -> None:
     village = params.get("village")
     if village and st.session_state["ui_cell"] != "All Cells":
         st.session_state["ui_village"] = village
+        st.session_state["_pending_village"] = {"name": village, "id": None}
     upi = params.get("upi")
     if upi:
         st.session_state["upi_input"] = upi
     st.session_state["location_confirmed"] = True
-
-
-def _save_location_to_url(district, sector, cell, village) -> None:
-    """Persist last place in the URL so refresh/return skips the picker."""
-    params = {"district": district}
-    if sector and sector != "All Sectors":
-        params["sector"] = sector
-    if cell:
-        params["cell"] = cell
-    if village:
-        params["village"] = village
-    upi = str(st.session_state.get("upi_input", "")).strip()
-    if upi:
-        params["upi"] = upi
-    if dict(st.query_params) != params:
-        st.query_params.clear()
-        st.query_params.update(params)
 
 
 def main() -> None:
@@ -1904,7 +2042,9 @@ def main() -> None:
     if not st.session_state.get("location_confirmed"):
         st.subheader(_t("welcome_heading"))
         st.markdown(_t("welcome_help"))
-        (_d, _s, _c, _v, _vid, _cv) = _location_picker()
+        _quick_search("landing")
+        (_d, _s, _c, _v, _vid, _cv) = _location_picker(
+            auto_confirm_village=True)
         st.markdown("#### " + _t("upi_heading"))
         st.caption(_t("welcome_upi_help"))
         st.text_input(_t("upi"), key="upi_input")
@@ -1929,6 +2069,7 @@ def main() -> None:
     with tab_place:
         st.subheader(_t("guided_heading"))
         st.markdown(_t("guided_help"))
+        _quick_search("aho")
         (district, sector, cell, village, village_id,
          cell_villages) = _location_picker()
         _save_location_to_url(district, sector, cell, village)

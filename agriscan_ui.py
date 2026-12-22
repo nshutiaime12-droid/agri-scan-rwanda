@@ -8,6 +8,8 @@ native-speaker check before merge; uncertain phrases keep the English
 alongside so nothing is confidently wrong.
 """
 
+import unicodedata
+
 LABELS: dict[str, dict[str, str]] = {
     "rw": {
         "title": "🌾 Agri-Scan Rwanda — Uko imyaka imeze",
@@ -104,6 +106,11 @@ LABELS: dict[str, dict[str, str]] = {
         "welcome_upi_help": "Cyangwa andika UPI y'umurima wawe niba uyizi (hitamo akarere karimo umurima mbere).",
         "see_crops": "🌾 Reba uko imyaka imeze",
         "change_location": "📍 Hindura aho uri",
+        "search_heading": "🔎 Shakisha aho uri",
+        "search_help": "Andika izina ry'akarere, umurenge, akagari cyangwa umudugudu, uhitemo aho uri.",
+        "search_placeholder": "Andika izina ry'aho uri…",
+        "search_no_results": "Nta hantu habonetse. Gerageza irindi zina cyangwa ukoreshe urutonde rukurikira.",
+        "search_min_chars": "Andika nibura inyuguti 3.",
     },
     "en": {
         "title": "🌾 Agri-Scan Rwanda: Crop Health & Climate Intelligence",
@@ -201,6 +208,11 @@ LABELS: dict[str, dict[str, str]] = {
         "welcome_upi_help": "Or enter your parcel UPI if you know it (choose the district containing the parcel first).",
         "see_crops": "🌾 See how the crops are doing",
         "change_location": "📍 Change location",
+        "search_heading": "🔎 Search for your place",
+        "search_help": "Type a district, sector, cell or village name and tap your place.",
+        "search_placeholder": "Type a place name…",
+        "search_no_results": "No place found. Try another spelling or use the guided list below.",
+        "search_min_chars": "Type at least 3 letters.",
     },
 }
 
@@ -307,3 +319,65 @@ def province_of_district(district: str) -> str | None:
         if district in districts:
             return key
     return None
+
+
+def _normalise_place(value: str) -> str:
+    """Case/accent-insensitive form for place-name search."""
+    decomposed = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold().strip()
+
+
+def search_places(query: str, district_sectors: dict, sector_cells: dict,
+                  village_records=(), limit: int = 20) -> list[dict]:
+    """Quick place search across district/sector/cell (+ live villages).
+
+    Rwanda reuses place names, so every result carries its full path
+    (village, cell, sector, district as applicable) for disambiguation.
+    Village records come from the live NISR query in app.py; the full
+    village dataset is not bundled. Returns dicts with level, name,
+    district, sector, cell, village, village_id and path.
+    """
+    needle = _normalise_place(query)
+    if len(needle) < 3:
+        return []
+    results: list[dict] = []
+
+    def add(level, name, district, sector=None, cell=None, village=None,
+            village_id=None):
+        normalised = _normalise_place(name)
+        if needle not in normalised:
+            return
+        rank = 0 if normalised == needle else 1 if normalised.startswith(needle) else 2
+        parts = [p for p in (village, cell, sector, district) if p]
+        results.append({
+            "level": level, "name": name, "district": district,
+            "sector": sector, "cell": cell, "village": village,
+            "village_id": village_id, "path": " › ".join(parts),
+            "_rank": rank,
+        })
+
+    for district, sectors in district_sectors.items():
+        add("district", district, district)
+        for sector in sectors:
+            add("sector", sector, district, sector=sector)
+            for cell in sector_cells.get(f"{district}|{sector}", []):
+                add("cell", cell, district, sector=sector, cell=cell)
+    for record in village_records or ():
+        add("village", record.get("village", ""), record.get("district", ""),
+            sector=record.get("sector"), cell=record.get("cell"),
+            village=record.get("village"),
+            village_id=record.get("village_id"))
+    level_order = {"village": 0, "cell": 1, "sector": 2, "district": 3}
+    seen = set()
+    unique = []
+    for result in sorted(results, key=lambda r: (r["_rank"], level_order[r["level"]], r["path"])):
+        key = (result["level"], result["district"], result["sector"],
+               result["cell"], result["village"], result["village_id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        result = {k: v for k, v in result.items() if k != "_rank"}
+        unique.append(result)
+        if len(unique) >= limit:
+            break
+    return unique
