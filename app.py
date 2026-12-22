@@ -1834,6 +1834,56 @@ def _location_picker():
     return district, sector, cell, village, village_id, cell_villages
 
 
+def _restore_location_from_url() -> None:
+    """Returning user: last place rides in URL query params (no account).
+
+    A refresh/bookmark/shared link carrying ?district=... goes straight
+    to results; a bare link still gets the welcome picker. Values are
+    validated against the boundary index before seeding session state.
+    """
+    if st.session_state.get("location_confirmed"):
+        return
+    params = st.query_params
+    district = params.get("district")
+    if district not in DISTRICT_SECTORS:
+        return
+    province = province_of_district(district)
+    if province:
+        st.session_state["ui_province"] = province
+    st.session_state["ui_district"] = district
+    sector = params.get("sector")
+    st.session_state["ui_sector"] = (
+        sector if sector in DISTRICT_SECTORS[district] else "All Sectors")
+    cell = params.get("cell")
+    valid_cells = SECTOR_CELLS.get(f"{district}|{sector}", []) \
+        if sector in DISTRICT_SECTORS[district] else []
+    st.session_state["ui_cell"] = cell if cell in valid_cells else "All Cells"
+    village = params.get("village")
+    if village and st.session_state["ui_cell"] != "All Cells":
+        st.session_state["ui_village"] = village
+    upi = params.get("upi")
+    if upi:
+        st.session_state["upi_input"] = upi
+    st.session_state["location_confirmed"] = True
+
+
+def _save_location_to_url(district, sector, cell, village) -> None:
+    """Persist last place in the URL so refresh/return skips the picker."""
+    params = {"district": district}
+    if sector and sector != "All Sectors":
+        params["sector"] = sector
+    if cell:
+        params["cell"] = cell
+    if village:
+        params["village"] = village
+    upi = str(st.session_state.get("upi_input", "")).strip()
+    if upi:
+        params["upi"] = upi
+    if dict(st.query_params) != params:
+        st.query_params.clear()
+        st.query_params.update(params)
+
+
 def main() -> None:
     st.markdown(_THEME_CSS, unsafe_allow_html=True)
     st.radio(
@@ -1850,15 +1900,17 @@ def main() -> None:
     # First open prompts for location (or UPI); the choice is kept in
     # session state so reruns/map clicks never re-prompt. "Change
     # location" on Ahabanza clears the flag and returns here.
+    _restore_location_from_url()
     if not st.session_state.get("location_confirmed"):
         st.subheader(_t("welcome_heading"))
         st.markdown(_t("welcome_help"))
-        _location_picker()
+        (_d, _s, _c, _v, _vid, _cv) = _location_picker()
         st.markdown("#### " + _t("upi_heading"))
         st.caption(_t("welcome_upi_help"))
         st.text_input(_t("upi"), key="upi_input")
         if st.button(_t("see_crops"), type="primary"):
             st.session_state["location_confirmed"] = True
+            _save_location_to_url(_d, _s, _c, _v)
             st.rerun()
         return
 
@@ -1879,6 +1931,7 @@ def main() -> None:
         st.markdown(_t("guided_help"))
         (district, sector, cell, village, village_id,
          cell_villages) = _location_picker()
+        _save_location_to_url(district, sector, cell, village)
 
     # ── Sidebar, shrunk: dates, layers, export only ───────────────────
     st.sidebar.header(_t("dates_header"))
@@ -1923,6 +1976,7 @@ def main() -> None:
     with tab_home:
         if st.button(_t("change_location")):
             st.session_state["location_confirmed"] = False
+            st.query_params.clear()
             st.rerun()
         try:
             roi, is_sector_mode = build_roi(district, sector, cell, village_id)
