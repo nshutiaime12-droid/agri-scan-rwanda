@@ -94,6 +94,7 @@ class ProvinceTests(unittest.TestCase):
     def test_tab_and_guided_labels_exist_both_languages(self):
         for key in ("tab_home", "tab_place", "tab_officer", "province",
                     "guided_heading", "no_account", "map_heading",
-                    "upi_heading"):
+                    "upi_heading", "welcome_heading", "welcome_help",
+                    "welcome_upi_help", "see_crops", "change_location"):
             self.assertIn(key, UI.LABELS["rw"])
             self.assertIn(key, UI.LABELS["en"])

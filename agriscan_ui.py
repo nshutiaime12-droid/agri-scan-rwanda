@@ -99,6 +99,11 @@ LABELS: dict[str, dict[str, str]] = {
         "map_heading": "🗺️ Ikarita y'imirima",
         "map_help": "Kanda ku murima wawe urebe uko umeze. Ibara ryerekana uko imyaka imeze ugereranyije n'ibisanzwe.",
         "upi_heading": "Andika UPI y'umurima wawe",
+        "welcome_heading": "👋 Murakaza neza! Hitamo aho uherereye",
+        "welcome_help": "Tangira uhitamo intara, akarere, umurenge, akagari n'umudugudu wawe. Ushobora guhagarara aho ugeze. Hanyuma urebe uko imyaka imeze aho uri.",
+        "welcome_upi_help": "Cyangwa andika UPI y'umurima wawe niba uyizi (hitamo akarere karimo umurima mbere).",
+        "see_crops": "🌾 Reba uko imyaka imeze",
+        "change_location": "📍 Hindura aho uri",
     },
     "en": {
         "title": "🌾 Agri-Scan Rwanda: Crop Health & Climate Intelligence",
@@ -191,6 +196,11 @@ LABELS: dict[str, dict[str, str]] = {
         "map_heading": "🗺️ Field map",
         "map_help": "Tap your field to see how it is doing. Colour shows crop condition compared with normal.",
         "upi_heading": "Enter your parcel UPI",
+        "welcome_heading": "👋 Welcome! Choose where you are",
+        "welcome_help": "Start by choosing your province, district, sector, cell and village. You can stop at any level. Then see how the crops are doing there.",
+        "welcome_upi_help": "Or enter your parcel UPI if you know it (choose the district containing the parcel first).",
+        "see_crops": "🌾 See how the crops are doing",
+        "change_location": "📍 Change location",
     },
 }
 

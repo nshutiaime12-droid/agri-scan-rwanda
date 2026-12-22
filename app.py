@@ -1741,6 +1741,99 @@ NDVI_LEGEND_HTML = """
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN APP
 # ─────────────────────────────────────────────────────────────────────────────
+def _location_picker():
+    """Guided Intara → Umudugudu picker (landing + Aho ndi tab).
+
+    Rendered once per run in exactly one place, so widget keys are
+    stable and the choice persists in session state across reruns.
+    Stop at any level: sector/cell/village all have an "all" option.
+    No account gate, no owner names — anyone can look.
+    Returns (district, sector, cell, village, village_id, cell_villages).
+    """
+    province = st.selectbox(
+        _t("province"), list(PROVINCES.keys()), key="ui_province",
+        format_func=lambda v: _t("province_" + v))
+    province_districts = [
+        d for d in PROVINCES[province] if d in DISTRICT_SECTORS]
+    # Province change: keep the district valid for the new province
+    # before the district widget is created.
+    if st.session_state.get("ui_district") not in province_districts:
+        st.session_state["ui_district"] = province_districts[0]
+    district = st.selectbox(
+        _t("district"), province_districts, key="ui_district")
+    sector_options = ["All Sectors"] + DISTRICT_SECTORS[district]
+    if st.session_state.get("ui_sector") not in sector_options:
+        st.session_state["ui_sector"] = "All Sectors"
+    sector = st.selectbox(
+        _t("sector"), sector_options, key="ui_sector",
+        format_func=lambda v: _t("all_sectors") if v == "All Sectors" else v)
+
+    # Show only cells belonging to selected sector (prevents
+    # wrong-district crashes)
+    if sector and sector != "All Sectors":
+        available_cells = SECTOR_CELLS.get(f"{district}|{sector}", [])
+    else:
+        available_cells = []
+    cell_options = ["All Cells"] + sorted(available_cells)
+    if st.session_state.get("ui_cell") not in cell_options:
+        st.session_state["ui_cell"] = "All Cells"
+    selected_cell = st.selectbox(
+        _t("cell"), cell_options, key="ui_cell",
+        format_func=lambda v: _t("all_cells") if v == "All Cells" else v)
+    cell = None if selected_cell == "All Cells" else selected_cell
+
+    # Village level: only the selected cell's villages are queried
+    # live from NISR (cached 24 h); the full 14,816-village dataset
+    # is never loaded into the app. Optional: default is whole cell.
+    village = None
+    village_id = None
+    cell_villages: list[dict] = []
+    if cell:
+        cell_villages, village_error = fetch_cell_villages(
+            district, sector, cell)
+        if village_error:
+            st.warning(village_error)
+        elif cell_villages:
+            names = [v["name"] for v in cell_villages]
+            # Disambiguate duplicate names within the cell.
+            labels = [
+                name if names.count(name) == 1
+                else f"{name} ({v['village_id']})"
+                for name, v in zip(names, cell_villages)
+            ]
+            village_options = ["All Villages"] + labels
+            if st.session_state.get("ui_village") not in village_options:
+                st.session_state["ui_village"] = "All Villages"
+            selected_village = st.selectbox(
+                _t("village"), village_options, key="ui_village",
+                format_func=lambda v: _t("all_villages")
+                if v == "All Villages" else v,
+            )
+            if selected_village != "All Villages":
+                chosen = cell_villages[labels.index(selected_village)]
+                village = chosen["name"]
+                village_id = chosen["village_id"]
+            st.caption(
+                f"{len(cell_villages)} villages in {cell}. "
+                f"{VILLAGE_ATTRIBUTION}")
+    else:
+        st.selectbox(
+            _t("village"), ["Select a cell first"], disabled=True,
+            format_func=lambda v: _t("select_cell_first")
+        )
+
+    _depth = (2 + (sector != "All Sectors") + bool(cell)
+              + bool(village_id))
+    st.markdown(
+        '<div class="ag-steps">'
+        + "".join('<i class="on"></i>' if i < _depth else "<i></i>"
+                  for i in range(5))
+        + "</div>", unsafe_allow_html=True)
+    st.caption(_t("no_account"))
+
+    return district, sector, cell, village, village_id, cell_villages
+
+
 def main() -> None:
     st.markdown(_THEME_CSS, unsafe_allow_html=True)
     st.radio(
@@ -1752,6 +1845,22 @@ def main() -> None:
         f"<h1>{html.escape(_t('title'))}</h1>"
         f"<p>{html.escape(_t('subtitle'))}</p></div>",
         unsafe_allow_html=True)
+
+    # ── Landing: greet + choose where you are before any results ─────
+    # First open prompts for location (or UPI); the choice is kept in
+    # session state so reruns/map clicks never re-prompt. "Change
+    # location" on Ahabanza clears the flag and returns here.
+    if not st.session_state.get("location_confirmed"):
+        st.subheader(_t("welcome_heading"))
+        st.markdown(_t("welcome_help"))
+        _location_picker()
+        st.markdown("#### " + _t("upi_heading"))
+        st.caption(_t("welcome_upi_help"))
+        st.text_input(_t("upi"), key="upi_input")
+        if st.button(_t("see_crops"), type="primary"):
+            st.session_state["location_confirmed"] = True
+            st.rerun()
+        return
 
     if not init_earth_engine():
         st.error("⚠️ Earth Engine could not be initialised. Ensure credentials are correct.")
@@ -1765,84 +1874,11 @@ def main() -> None:
     tab_home, tab_place, tab_officer = st.tabs(
         [_t("tab_home"), _t("tab_place"), _t("tab_officer")])
 
-    # ── Aho ndi: guided Intara → Umudugudu flow in the main area ──────
-    # Stop at any level: sector/cell/village all have an "all" option.
-    # No account gate, no owner names — anyone can look.
     with tab_place:
         st.subheader(_t("guided_heading"))
         st.markdown(_t("guided_help"))
-        province = st.selectbox(
-            _t("province"), list(PROVINCES.keys()), key="ui_province",
-            format_func=lambda v: _t("province_" + v))
-        province_districts = [
-            d for d in PROVINCES[province] if d in DISTRICT_SECTORS]
-        # Province change: keep the district valid for the new province
-        # before the district widget is created.
-        if st.session_state.get("ui_district") not in province_districts:
-            st.session_state["ui_district"] = province_districts[0]
-        district = st.selectbox(
-            _t("district"), province_districts, key="ui_district")
-        sector = st.selectbox(
-            _t("sector"), ["All Sectors"] + DISTRICT_SECTORS[district],
-            format_func=lambda v: _t("all_sectors") if v == "All Sectors" else v)
-
-        # Show only cells belonging to selected sector (prevents
-        # wrong-district crashes)
-        if sector and sector != "All Sectors":
-            available_cells = SECTOR_CELLS.get(f"{district}|{sector}", [])
-        else:
-            available_cells = []
-        cell_options = ["All Cells"] + sorted(available_cells)
-        selected_cell = st.selectbox(
-            _t("cell"), cell_options,
-            format_func=lambda v: _t("all_cells") if v == "All Cells" else v)
-        cell = None if selected_cell == "All Cells" else selected_cell
-
-        # Village level: only the selected cell's villages are queried
-        # live from NISR (cached 24 h); the full 14,816-village dataset
-        # is never loaded into the app. Optional: default is whole cell.
-        village = None
-        village_id = None
-        cell_villages: list[dict] = []
-        if cell:
-            cell_villages, village_error = fetch_cell_villages(
-                district, sector, cell)
-            if village_error:
-                st.warning(village_error)
-            elif cell_villages:
-                names = [v["name"] for v in cell_villages]
-                # Disambiguate duplicate names within the cell.
-                labels = [
-                    name if names.count(name) == 1
-                    else f"{name} ({v['village_id']})"
-                    for name, v in zip(names, cell_villages)
-                ]
-                selected_village = st.selectbox(
-                    _t("village"), ["All Villages"] + labels,
-                    format_func=lambda v: _t("all_villages")
-                    if v == "All Villages" else v,
-                )
-                if selected_village != "All Villages":
-                    chosen = cell_villages[labels.index(selected_village)]
-                    village = chosen["name"]
-                    village_id = chosen["village_id"]
-                st.caption(
-                    f"{len(cell_villages)} villages in {cell}. "
-                    f"{VILLAGE_ATTRIBUTION}")
-        else:
-            st.selectbox(
-                _t("village"), ["Select a cell first"], disabled=True,
-                format_func=lambda v: _t("select_cell_first")
-            )
-
-        _depth = (2 + (sector != "All Sectors") + bool(cell)
-                  + bool(village_id))
-        st.markdown(
-            '<div class="ag-steps">'
-            + "".join('<i class="on"></i>' if i < _depth else "<i></i>"
-                      for i in range(5))
-            + "</div>", unsafe_allow_html=True)
-        st.caption(_t("no_account"))
+        (district, sector, cell, village, village_id,
+         cell_villages) = _location_picker()
 
     # ── Sidebar, shrunk: dates, layers, export only ───────────────────
     st.sidebar.header(_t("dates_header"))
@@ -1885,6 +1921,9 @@ def main() -> None:
             "(Gashora pilot).")
 
     with tab_home:
+        if st.button(_t("change_location")):
+            st.session_state["location_confirmed"] = False
+            st.rerun()
         try:
             roi, is_sector_mode = build_roi(district, sector, cell, village_id)
         except ValueError as exc:
