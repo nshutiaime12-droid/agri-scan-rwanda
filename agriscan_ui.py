@@ -84,6 +84,21 @@ LABELS: dict[str, dict[str, str]] = {
         "location_details": "📍 Aho umurima uri",
         "not_specified": "Ntibyatoranyijwe",
         "export_header": "📥 Kohereza (Export)",
+        "tab_home": "🏠 Ahabanza",
+        "tab_place": "📍 Aho ndi",
+        "tab_officer": "🧭 Umujyanama",
+        "province": "Intara (Province)",
+        "province_east": "Iburasirazuba",
+        "province_north": "Amajyaruguru",
+        "province_south": "Amajyepfo",
+        "province_west": "Iburengerazuba",
+        "province_kigali": "Umujyi wa Kigali",
+        "guided_heading": "📍 Hitamo aho uherereye",
+        "guided_help": "Hitamo intambwe ku yindi. Ushobora guhagarara aho ugeze — urugero, ku murenge gusa. Hanyuma jya kuri Ahabanza urebe imyaka.",
+        "no_account": "Nta konti isabwa. Umuntu wese ashobora kureba.",
+        "map_heading": "🗺️ Ikarita y'imirima",
+        "map_help": "Kanda ku murima wawe urebe uko umeze. Ibara ryerekana uko imyaka imeze ugereranyije n'ibisanzwe.",
+        "upi_heading": "Andika UPI y'umurima wawe",
     },
     "en": {
         "title": "🌾 Agri-Scan Rwanda: Crop Health & Climate Intelligence",
@@ -161,6 +176,21 @@ LABELS: dict[str, dict[str, str]] = {
         "location_details": "📍 Farm Location Details",
         "not_specified": "Not specified",
         "export_header": "📥 Export",
+        "tab_home": "🏠 Ahabanza (Home)",
+        "tab_place": "📍 Aho ndi (Where I am)",
+        "tab_officer": "🧭 Umujyanama (Officer)",
+        "province": "Province (Intara)",
+        "province_east": "Eastern Province",
+        "province_north": "Northern Province",
+        "province_south": "Southern Province",
+        "province_west": "Western Province",
+        "province_kigali": "City of Kigali",
+        "guided_heading": "📍 Choose where you are",
+        "guided_help": "Choose step by step. You can stop at any level — for example, at sector only. Then open Ahabanza to see the crops.",
+        "no_account": "No account needed. Anyone can look.",
+        "map_heading": "🗺️ Field map",
+        "map_help": "Tap your field to see how it is doing. Colour shows crop condition compared with normal.",
+        "upi_heading": "Enter your parcel UPI",
     },
 }
 
@@ -243,3 +273,27 @@ def coverage_key(clear_pixels: int | None) -> str:
     if clear_pixels < 30:
         return "coverage_part"
     return "coverage_most"
+
+
+# Province (Intara) -> districts (Uturere), static administrative mapping
+# for the guided location flow. Keys are label suffixes (province_<key>).
+# District lists are alphabetical; together they cover all 30 districts
+# in boundary_index.json (pinned by tests).
+PROVINCES: dict[str, list[str]] = {
+    "east": ["Bugesera", "Gatsibo", "Kayonza", "Kirehe", "Ngoma",
+             "Nyagatare", "Rwamagana"],
+    "north": ["Burera", "Gakenke", "Gicumbi", "Musanze", "Rulindo"],
+    "south": ["Gisagara", "Huye", "Kamonyi", "Muhanga", "Nyamagabe",
+              "Nyanza", "Nyaruguru", "Ruhango"],
+    "west": ["Karongi", "Ngororero", "Nyabihu", "Nyamasheke", "Rubavu",
+             "Rusizi", "Rutsiro"],
+    "kigali": ["Gasabo", "Kicukiro", "Nyarugenge"],
+}
+
+
+def province_of_district(district: str) -> str | None:
+    """Province key containing `district`, or None if unknown."""
+    for key, districts in PROVINCES.items():
+        if district in districts:
+            return key
+    return None

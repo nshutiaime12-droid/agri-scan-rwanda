@@ -5,6 +5,7 @@ anywhere. They pin the existing alert/confidence thresholds so the
 interface redesign cannot silently change the numbers' meaning.
 """
 import importlib.util
+import json
 import pathlib
 import unittest
 
@@ -75,3 +76,24 @@ class CoverageWordingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProvinceTests(unittest.TestCase):
+    def test_provinces_cover_all_30_districts_exactly_once(self):
+        index = json.loads((ROOT / "boundary_index.json").read_text())
+        mapped = [d for ds in UI.PROVINCES.values() for d in ds]
+        self.assertEqual(sorted(mapped),
+                         sorted(index["district_sectors"].keys()))
+        self.assertEqual(len(mapped), 30)
+
+    def test_province_of_district(self):
+        self.assertEqual(UI.province_of_district("Bugesera"), "east")
+        self.assertEqual(UI.province_of_district("Gasabo"), "kigali")
+        self.assertIsNone(UI.province_of_district("Nowhere"))
+
+    def test_tab_and_guided_labels_exist_both_languages(self):
+        for key in ("tab_home", "tab_place", "tab_officer", "province",
+                    "guided_heading", "no_account", "map_heading",
+                    "upi_heading"):
+            self.assertIn(key, UI.LABELS["rw"])
+            self.assertIn(key, UI.LABELS["en"])
