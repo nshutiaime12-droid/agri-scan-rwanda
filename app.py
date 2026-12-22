@@ -1,3 +1,4 @@
+import html
 import os
 import json
 import logging
@@ -14,6 +15,35 @@ import streamlit as st
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 from supabase import create_client, Client
+
+from agriscan_ui import (
+    LATEST_CLEAR_WINDOW_DAYS, age_phrase, confidence_level,
+    coverage_key, label as _label,
+    verdict_keys,
+)
+
+
+def _lang() -> str:
+    return st.session_state.get("ui_lang", "rw")
+
+
+def _t(key: str) -> str:
+    return _label(_lang(), key)
+
+
+# Clean, calm theme: our own card/chip markup only (no deep styling of
+# Streamlit internals, whose class names change between versions).
+_THEME_CSS = """
+<style>
+.ag-verdict {border-left: 8px solid #1e8449; background: #f2f8f3;
+  border-radius: 12px; padding: 16px 18px; margin: 8px 0 14px 0;}
+.ag-verdict h3 {margin: 0 0 4px 0; font-size: 1.25rem;}
+.ag-verdict p {margin: 2px 0; font-size: 1.05rem;}
+.ag-chip {display: inline-block; background: #e3efe5; color: #14532d;
+  border-radius: 999px; padding: 2px 10px; margin: 6px 6px 0 0;
+  font-size: 0.85rem;}
+</style>
+"""
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -426,7 +456,13 @@ def compute_ndvi_anomaly(
     scale: int = 10,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
-    Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean, rain_pct_mean, n_images)
+    Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean,
+    rain_pct_mean, n_images, clear_info). clear_info describes the
+    latest-clear composite (step 2): per-pixel most recent clear
+    Sentinel-2 observation over the trailing LATEST_CLEAR_WINDOW_DAYS,
+    used only to fill pixels the seasonal median could not see
+    (persistent cloud). No spatial interpolation: every filled value
+    is a real observation, and its age is reported.
     NDMI (vegetation water content) is computed alongside NDVI for multi-indicator evidence.
     n_images = number of cloud-free Sentinel-2 images used — drives confidence score.
     """
@@ -466,7 +502,7 @@ def compute_ndvi_anomaly(
     current_ic  = s2_both.filterDate(str(start), str(end + timedelta(days=1)))
     n_images    = current_ic.size().getInfo()
     if n_images == 0:
-        return None, 0.0, 0.0, 0.0, 0.0, 0
+        return None, 0.0, 0.0, 0.0, 0.0, 0, None
 
     masked_baseline = baseline_ic.map(lambda img: img.updateMask(combined_mask))
     mean_img = masked_baseline.mean()
@@ -490,6 +526,67 @@ def compute_ndvi_anomaly(
     # Z-score on NDVI (primary stress indicator)
     ndvi_std = std_img.select("NDVI").rename("NDVI")
     z_score  = current_ndvi.subtract(mean_img.select("NDVI")).divide(ndvi_std.max(0.01)).rename("z_score").clip(roi)
+
+    # Step 2 -- latest-clear composite for cloud gaps. Mosaic sorted by
+    # time puts the most recent valid (SCL-clear, cropland) observation
+    # on top per pixel; obs_ms records when that pixel was last seen.
+    # It fills ONLY pixels masked in the seasonal median above, so
+    # headline numbers change solely where cloud hid the ground for
+    # the whole window. Failure here must not break the summary: the
+    # seasonal result stands and clear_info reports the error.
+    clear_info = None
+    try:
+        _win_start = end - timedelta(days=LATEST_CLEAR_WINDOW_DAYS - 1)
+        _recent = current_ic.filterDate(
+            str(_win_start), str(end + timedelta(days=1)))
+
+        def _prep(img):
+            obs = (ee.Image.constant(img.date().millis())
+                   .rename("obs_ms")
+                   .updateMask(img.select("NDVI").mask()))
+            return (img.select(["NDVI", "NDMI"]).addBands(obs)
+                    .updateMask(combined_mask))
+
+        if _recent.size().getInfo() == 0:
+            raise ValueError(
+                f"no Sentinel-2 scenes in the last "
+                f"{LATEST_CLEAR_WINDOW_DAYS} days")
+        _mosaic = _recent.map(_prep).sort("system:time_start").mosaic()
+        _end_ms = int(datetime(end.year, end.month, end.day,
+                               tzinfo=timezone.utc).timestamp() * 1000)
+        _age = (ee.Image.constant(_end_ms)
+                .subtract(_mosaic.select("obs_ms"))
+                .divide(86_400_000).rename("age_days"))
+        _z_latest = (_mosaic.select("NDVI")
+                     .subtract(mean_img.select("NDVI"))
+                     .divide(ndvi_std.max(0.01))
+                     .rename("z_score").clip(roi))
+        _age_stats = _age.reduceRegion(
+            reducer=(ee.Reducer.median()
+                     .combine(ee.Reducer.max(), sharedInputs=True)
+                     .combine(ee.Reducer.count(), sharedInputs=True)),
+            geometry=roi, scale=max(scale, 20), maxPixels=1e9,
+            tileScale=4)
+        _crop_count = combined_mask.reduceRegion(
+            reducer=ee.Reducer.sum(), geometry=roi,
+            scale=max(scale, 20), maxPixels=1e9, tileScale=4)
+        _batched_clear = ee.Dictionary({
+            "age": _age_stats, "crop": _crop_count.get("Map"),
+        }).getInfo() or {}
+        _age_d = _batched_clear.get("age") or {}
+        _seen = _age_d.get("age_days_count")
+        _crop = _batched_clear.get("crop")
+        # Stats succeeded, so the mosaic graph is valid: now fill.
+        z_score = z_score.unmask(_z_latest)
+        clear_info = {
+            "window_days": LATEST_CLEAR_WINDOW_DAYS,
+            "median_age_days": _age_d.get("age_days_median"),
+            "oldest_age_days": _age_d.get("age_days_max"),
+            "coverage_pct": (round(100.0 * _seen / _crop, 1)
+                             if _seen is not None and _crop else None),
+        }
+    except Exception as exc:  # seasonal summary still valid
+        clear_info = {"error": str(exc)}
 
     # NDMI anomaly — vegetation water content change vs baseline
     ndmi_baseline_mean = mean_img.select("NDMI")
@@ -516,7 +613,8 @@ def compute_ndvi_anomaly(
     ndmi_mean = float(batched.get("ndmi") or 0.0)
     stress_km2 = round(float(batched.get("stress") or 0.0), 1)
 
-    return z_score, stress_km2, baseline_mean, ndmi_mean, 0.0, n_images
+    return (z_score, stress_km2, baseline_mean, ndmi_mean, 0.0,
+            n_images, clear_info)
 
 @st.cache_resource(show_spinner=False)
 def _summary_cache() -> dict:
@@ -528,7 +626,7 @@ def _summary_cache() -> dict:
 def get_anomaly_summary(
     district: str, sector: str, cell: str | None, village_id: str | None,
     start_str: str, end_str: str,
-    version: str = "v1-balanced-caching",
+    version: str = "v2-latest-clear",
 ) -> dict:
     """Cached anomaly summary keyed by full location + dates + version.
 
@@ -547,15 +645,15 @@ def get_anomaly_summary(
     roi, _ = build_roi(district, sector, cell, village_id)
     start, end = date.fromisoformat(start_str), date.fromisoformat(end_str)
     scale = _summary_scale(sector, cell, village_id)
-    z_img, stress_km2, baseline_mean, ndmi_mean, _, n_images = (
-        compute_ndvi_anomaly(roi, start, end, scale=scale)
-    )
+    (z_img, stress_km2, baseline_mean, ndmi_mean, _, n_images,
+     clear_info) = compute_ndvi_anomaly(roi, start, end, scale=scale)
     result = {
         "z_image": z_img,
         "stress_km2": stress_km2,
         "baseline_mean": baseline_mean,
         "ndmi_mean": ndmi_mean,
         "n_images": n_images,
+        "clear_info": clear_info,
         "scale": scale,
     }
     if len(cache) > 64:  # bound memory: drop oldest entries
@@ -1200,13 +1298,32 @@ def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
 
 
 def _show_parcel_stats(title: str, stats: dict) -> None:
+    """Farmer/cooperative-facing parcel card: area + stressed share +
+    plain action only. Pixel counts and Z-scores are technical detail
+    and live in the collapsed expander (Nshuti, 22 Dec 2026)."""
     st.markdown(f"### {title}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Area", f"{stats['area_ha']} ha" if stats["area_ha"] is not None else "N/A")
-    c2.metric("Clear pixels (10 m)", stats["clear_pixels"] if stats["clear_pixels"] is not None else "N/A")
-    c3.metric("Median Z-score", f"{round(stats['median_z'], 2)} σ" if stats["median_z"] is not None else "N/A")
-    c4.metric("Pixels stressed", f"{stats['pct_stressed']}%" if stats["pct_stressed"] is not None else "N/A")
-    st.caption(stats["confidence"])
+    c1, c2 = st.columns(2)
+    c1.metric(_t("parcel_area"),
+              f"{stats['area_ha']} ha" if stats["area_ha"] is not None else "N/A")
+    c2.metric(_t("parcel_stressed"),
+              f"{stats['pct_stressed']}%" if stats["pct_stressed"] is not None else "N/A")
+    pct = stats["pct_stressed"]
+    if pct is None:
+        st.info(_t("verdict_no_data") + " " + _t("action_no_data"))
+    elif pct > 30:
+        st.warning(_t("verdict_moderate") + " " + _t("action_high"))
+    elif pct > 10:
+        st.info(_t("verdict_moderate") + " " + _t("action_moderate"))
+    else:
+        st.success(_t("verdict_normal") + " " + _t("action_normal"))
+    st.caption(_t(coverage_key(stats["clear_pixels"])))
+    with st.expander(_t("technical"), expanded=False):
+        t1, t2 = st.columns(2)
+        t1.metric(_t("parcel_clear_pixels"),
+                  stats["clear_pixels"] if stats["clear_pixels"] is not None else "N/A")
+        t2.metric(_t("parcel_median_z"),
+                  f"{round(stats['median_z'], 2)} σ" if stats["median_z"] is not None else "N/A")
+        st.caption(stats["confidence"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1403,12 +1520,12 @@ def officer_workflow(district, sector, cell, village, village_id,
                      season_label, stress_pct, stress_km2,
                      total_cropland_km2, n_images, supabase) -> None:
     st.markdown("---")
-    st.subheader("🧭 Officer Workflow")
+    st.subheader(_t("officer_header"))
     st.caption("Lazy tools for the sector officer — nothing below computes "
                "until you open it, so the map stays fast.")
 
     # 1 ─ Weekly watchlist (button-only, cached summaries)
-    with st.expander("📋 Weekly watchlist — visit first"):
+    with st.expander(_t("watchlist")):
         if sector == "All Sectors":
             st.info("Select a sector first; the watchlist ranks its cells "
                     "(or the selected cell's villages).")
@@ -1474,7 +1591,7 @@ def officer_workflow(district, sector, cell, village, village_id,
                 st.session_state["watchlist_top"] = ranked[0]["name"]
 
     # 2 ─ Officer-confirmed crop + value at risk
-    with st.expander("🌽 Crop & value at risk (gusarura)"):
+    with st.expander(_t("crop_value")):
         parcel = st.session_state.get("last_parcel_stats") or {}
         default_area = parcel.get("area_ha") or 0.5
         area_source = ("selected/drawn parcel" if parcel.get("area_ha")
@@ -1518,7 +1635,7 @@ def officer_workflow(district, sector, cell, village, village_id,
                    + ". Planning range only — confirm in the field before advising spending.")
 
     # 3 ─ Ground-truth feedback (session + CSV; Supabase only if configured)
-    with st.expander("✅ Ground-truth feedback"):
+    with st.expander(_t("ground_truth")):
         st.caption("Record what you found on site. No personal data. "
                    "Stored in this session and downloadable as CSV"
                    + ("; also inserted into the configured Supabase table."
@@ -1562,7 +1679,7 @@ def officer_workflow(district, sector, cell, village, village_id,
                                mime="text/csv")
 
     # 4 ─ SMS draft approval preview (NO sending)
-    with st.expander("📱 SMS advisory draft (preview only)"):
+    with st.expander(_t("sms_draft")):
         st.caption("Draft for officer approval. Nothing is sent from here — "
                    "Africa's Talking sending stays disabled until the rotated "
                    "key is configured. Send only to farmers who opted in; "
@@ -1609,13 +1726,13 @@ NDVI_LEGEND_HTML = """
 # MAIN APP
 # ─────────────────────────────────────────────────────────────────────────────
 def main() -> None:
-    st.title("🌾 Agri-Scan Rwanda: Crop Health & Climate Intelligence")
-    st.markdown(
-        "Seasonal Earth Observation & Food Security Monitoring — "
-        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover. "
-        "Sentinel-2 revisits about every 5 days; this is a seasonal "
-        "composite, not real-time."
-    )
+    st.markdown(_THEME_CSS, unsafe_allow_html=True)
+    st.sidebar.radio(
+        _label("rw", "language"), ["rw", "en"], key="ui_lang",
+        format_func=lambda v: "Ikinyarwanda" if v == "rw" else "English",
+        horizontal=True)
+    st.title(_t("title"))
+    st.markdown(_t("subtitle"))
 
     if not init_earth_engine():
         st.error("⚠️ Earth Engine could not be initialised. Ensure credentials are correct.")
@@ -1624,9 +1741,10 @@ def main() -> None:
     supabase = get_supabase()
 
     # Sidebar Inputs
-    st.sidebar.header("📍 Location & Search")
-    district = st.sidebar.selectbox("District", list(DISTRICT_SECTORS.keys()))
-    sector   = st.sidebar.selectbox("Sector (Umurenge)", ["All Sectors"] + DISTRICT_SECTORS[district])
+    st.sidebar.header(_t("location_header"))
+    district = st.sidebar.selectbox(_t("district"), list(DISTRICT_SECTORS.keys()))
+    sector   = st.sidebar.selectbox(_t("sector"), ["All Sectors"] + DISTRICT_SECTORS[district],
+                                    format_func=lambda v: _t("all_sectors") if v == "All Sectors" else v)
     
     # Show only cells belonging to selected sector (prevents wrong-district crashes)
     if sector and sector != "All Sectors":
@@ -1634,7 +1752,8 @@ def main() -> None:
     else:
         available_cells = []
     cell_options = ["All Cells"] + sorted(available_cells)
-    selected_cell = st.sidebar.selectbox("Cell (Akagari)", cell_options)
+    selected_cell = st.sidebar.selectbox(_t("cell"), cell_options,
+                                         format_func=lambda v: _t("all_cells") if v == "All Cells" else v)
     cell = None if selected_cell == "All Cells" else selected_cell
 
     # Village level: only the selected cell's villages are queried live
@@ -1655,7 +1774,8 @@ def main() -> None:
                 for name, v in zip(names, cell_villages)
             ]
             selected_village = st.sidebar.selectbox(
-                "Village (Umudugudu)", ["All Villages"] + labels
+                _t("village"), ["All Villages"] + labels,
+                format_func=lambda v: _t("all_villages") if v == "All Villages" else v,
             )
             if selected_village != "All Villages":
                 chosen = cell_villages[labels.index(selected_village)]
@@ -1666,14 +1786,15 @@ def main() -> None:
             )
     else:
         st.sidebar.selectbox(
-            "Village (Umudugudu)", ["Select a cell first"], disabled=True
+            _t("village"), ["Select a cell first"], disabled=True,
+            format_func=lambda v: _t("select_cell_first")
         )
 
     st.sidebar.markdown("---")
-    upi_input = st.sidebar.text_input("🆔 UPI (Parcel ID)", placeholder="e.g., 3/03/04/01/123")
+    upi_input = st.sidebar.text_input(_t("upi"), placeholder="e.g., 3/03/04/01/123")
 
     st.sidebar.markdown("---")
-    st.sidebar.header("📅 Date Range")
+    st.sidebar.header(_t("dates_header"))
     default_end   = date.today() - timedelta(days=1)
     # Default to most recent completed wet season (Oct–May)
     # so Eastern Province districts show meaningful crop stress data
@@ -1685,19 +1806,19 @@ def main() -> None:
         # Jun-Sep dry season: show previous wet season
         default_start = date(default_end.year - 1, 10, 1)
         default_end   = date(default_end.year, 5, 31)
-    start_date = st.sidebar.date_input("Start", default_start)
-    end_date   = st.sidebar.date_input("End",   default_end)
+    start_date = st.sidebar.date_input(_t("start"), default_start)
+    end_date   = st.sidebar.date_input(_t("end"),   default_end)
 
     if start_date >= end_date:
         st.sidebar.error("Start date must be before end date.")
         st.stop()
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🛰️ Map Layers")
-    show_ndvi = st.sidebar.checkbox("Crop Vigor Z-Score Anomaly (Sentinel-2)", value=True)
-    show_rain = st.sidebar.checkbox("Rainfall Anomaly % (CHIRPS)",    value=False)
-    show_soc  = st.sidebar.checkbox("Soil Organic Carbon (SoilGrids)", value=False)
-    show_parcels = st.sidebar.checkbox("Parcel boundaries (LAIS cadastral parcels)", value=False)
+    st.sidebar.header(_t("layers_header"))
+    show_ndvi = st.sidebar.checkbox(_t("layer_ndvi"), value=True)
+    show_rain = st.sidebar.checkbox(_t("layer_rain"),    value=False)
+    show_soc  = st.sidebar.checkbox(_t("layer_soc"), value=False)
+    show_parcels = st.sidebar.checkbox(_t("layer_parcels"), value=False)
     if show_parcels:
         st.sidebar.caption(
             LAIS_ATTRIBUTION + " If LAIS is unreachable, predicted FTW "
@@ -1712,6 +1833,7 @@ def main() -> None:
     location_label = village or (cell if (cell and cell != 'All Cells') else (sector if is_sector_mode else district))
     wet            = _is_wet_season(start_date, end_date)
     season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
+    season_display = _t("wet_season") if wet else _t("dry_season")
 
     _t0 = time.perf_counter()
     with st.spinner("Computing geospatial indicators..."):
@@ -1725,6 +1847,7 @@ def main() -> None:
         baseline_mean = summary["baseline_mean"]
         ndmi_mean = summary["ndmi_mean"]
         n_images = summary["n_images"]
+        clear_info = summary.get("clear_info")
         summary_scale = summary["scale"]
         total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
         stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
@@ -1796,60 +1919,98 @@ def main() -> None:
         map_center = st.session_state["roi_center"]
         zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
 
-    # KPI Row
-    if stress_pct > HIGH_ALERT_PCT:
-        alert_label, alert_color = "🔴 High Alert", "inverse"
-    elif stress_pct > MODERATE_ALERT_PCT:
-        alert_label, alert_color = "🟡 Moderate", "off"
-    else:
-        alert_label, alert_color = "🟢 Normal", "normal"
+    # Verdict card FIRST (step 1): plain-language summary before any
+    # technical numbers. Same thresholds as the advisory below.
+    _vkey, _akey, _vcolour = verdict_keys(stress_pct, n_images)
+    _ci = clear_info if isinstance(clear_info, dict) else {}
+    _level = confidence_level(
+        n_images, _ci.get("median_age_days"), _ci.get("coverage_pct"))
+    _chips = [
+        f"{location_label} · {season_display}",
+        f"{stress_pct}% {_t('stressed_share')}",
+        f"{_t('confidence')}: {_t('confidence_' + _level)} "
+        f"({n_images} {_t('images')})",
+    ]
+    _age = age_phrase(_lang(), _ci.get("median_age_days"))
+    if _age:
+        _chips.append(f"{_t('last_clear')}: {_age}")
+    if _ci.get("coverage_pct") is not None:
+        _chips.append(
+            f"{_ci['coverage_pct']}% {_t('clear_coverage')}")
+    st.markdown(
+        f'<div class="ag-verdict" style="border-left-color:{_vcolour}">'
+        f"<h3>{html.escape(_t('verdict_heading'))} — "
+        f"{html.escape(str(location_label))}</h3>"
+        f"<p><b>{html.escape(_t(_vkey))}</b></p>"
+        f"<p>{html.escape(_t(_akey))}</p>"
+        + "".join(f'<span class="ag-chip">{html.escape(c)}</span>'
+                  for c in _chips)
+        + "</div>",
+        unsafe_allow_html=True)
+    if _ci.get("error"):
+        st.caption(
+            "Latest-clear cloud-gap fill unavailable this run "
+            f"({_ci['error']}); seasonal composite shown as before.")
+    elif _ci:
+        st.caption(
+            f"Cloud gaps: pixels the seasonal composite could not see "
+            f"are filled from the most recent clear Sentinel-2 view "
+            f"within {_ci.get('window_days')} days (real observations, "
+            f"never interpolated); age/coverage above. / Ibicu: "
+            f"ibyihishwe byuzuzwa n'ifoto iheruka igaragara neza.")
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Selected Area", location_label)
-    k2.metric("Season", season_label)
-    k3.metric("Cropland Stress", f"{stress_km2} km²  ({stress_pct}%)", delta=alert_label, delta_color=alert_color)
-    k4.metric("Total Cropland Area", f"{total_cropland_km2} km²", delta=f"Baseline NDVI {round(baseline_mean, 3)}" if baseline_mean else "—")
 
-    # Confidence score based on number of cloud-free images
-    if n_images >= 8:
-        confidence_label = "🟢 High ({} images)".format(n_images)
-        confidence_color = "normal"
-    elif n_images >= 3:
-        confidence_label = "🟡 Medium ({} images)".format(n_images)
-        confidence_color = "off"
-    elif n_images > 0:
-        confidence_label = "🔴 Low ({} images)".format(n_images)
-        confidence_color = "inverse"
-    else:
-        confidence_label = "⚠️ No data"
-        confidence_color = "inverse"
+    with st.expander(_t("technical"), expanded=False):
+        # KPI Row
+        if stress_pct > HIGH_ALERT_PCT:
+            alert_label, alert_color = "🔴 High Alert", "inverse"
+        elif stress_pct > MODERATE_ALERT_PCT:
+            alert_label, alert_color = "🟡 Moderate", "off"
+        else:
+            alert_label, alert_color = "🟢 Normal", "normal"
 
-    # NDMI interpretation
-    if ndmi_mean < -0.15:
-        ndmi_label = "🔴 Severe water stress"
-    elif ndmi_mean < -0.05:
-        ndmi_label = "🟡 Mild water stress"
-    elif ndmi_mean > 0.05:
-        ndmi_label = "🔵 Good water content"
-    else:
-        ndmi_label = "🟢 Normal water content"
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(_t("selected_area"), location_label)
+        k2.metric(_t("season"), season_display)
+        k3.metric(_t("cropland_stress"), f"{stress_km2} km²  ({stress_pct}%)", delta=alert_label, delta_color=alert_color)
+        k4.metric(_t("total_cropland"), f"{total_cropland_km2} km²", delta=f"Baseline NDVI {round(baseline_mean, 3)}" if baseline_mean else "—")
 
-    kn1, kn2 = st.columns(2)
-    kn1.metric("Data Confidence", confidence_label,
-               delta="Sentinel-2 scenes in window (scene cloud <30%, SCL pixel masking)",
-               delta_color=confidence_color)
-    kn2.metric("Vegetation Water (NDMI)", f"{round(ndmi_mean, 3):+.3f}",
-               delta=ndmi_label,
-               delta_color="inverse" if ndmi_mean < -0.05 else "normal")
+        # Confidence: scene count, reduced when the latest clear view
+        # is old or coverage is patchy (agriscan_ui.confidence_level).
+        _conf_icon = {"high": "🟢", "medium": "🟡",
+                      "low": "🔴", "none": "⚠️"}[_level]
+        confidence_label = (
+            f"{_conf_icon} {_t('confidence_' + _level)} "
+            f"({n_images} {_t('images')})")
+        confidence_color = {"high": "normal", "medium": "off",
+                            "low": "inverse", "none": "inverse"}[_level]
 
-    if show_rain or show_soc:
-        kr1, kr2 = st.columns(2)
-        if show_rain:
-            kr1.metric("Rainfall Anomaly", f"{rain_pct}%" if rain_pct is not None else "N/A", delta=rain_label,
-                       delta_color="inverse" if (rain_pct is not None and rain_pct < -20) else ("off" if (rain_pct is not None and rain_pct < -10) else "normal"))
-        if show_soc:
-            kr2.metric("Soil Organic Carbon", f"{soc_val} g/kg" if soc_val is not None else "N/A", delta=soc_label,
-                       delta_color="inverse" if (soc_val is not None and soc_val < 20) else ("off" if (soc_val is not None and soc_val < 40) else "normal"))
+        # NDMI interpretation
+        if ndmi_mean < -0.15:
+            ndmi_label = "🔴 Severe water stress"
+        elif ndmi_mean < -0.05:
+            ndmi_label = "🟡 Mild water stress"
+        elif ndmi_mean > 0.05:
+            ndmi_label = "🔵 Good water content"
+        else:
+            ndmi_label = "🟢 Normal water content"
+
+        kn1, kn2 = st.columns(2)
+        kn1.metric(_t("data_confidence"), confidence_label,
+                   delta="Sentinel-2 scenes in window (scene cloud <30%, SCL pixel masking)",
+                   delta_color=confidence_color)
+        kn2.metric(_t("vegetation_water"), f"{round(ndmi_mean, 3):+.3f}",
+                   delta=ndmi_label,
+                   delta_color="inverse" if ndmi_mean < -0.05 else "normal")
+
+        if show_rain or show_soc:
+            kr1, kr2 = st.columns(2)
+            if show_rain:
+                kr1.metric(_t("rainfall_anomaly"), f"{rain_pct}%" if rain_pct is not None else "N/A", delta=rain_label,
+                           delta_color="inverse" if (rain_pct is not None and rain_pct < -20) else ("off" if (rain_pct is not None and rain_pct < -10) else "normal"))
+            if show_soc:
+                kr2.metric(_t("soil_carbon"), f"{soc_val} g/kg" if soc_val is not None else "N/A", delta=soc_label,
+                           delta_color="inverse" if (soc_val is not None and soc_val < 20) else ("off" if (soc_val is not None and soc_val < 40) else "normal"))
 
     st.markdown("---")
 
@@ -2063,128 +2224,129 @@ def main() -> None:
         except Exception as exc:
             st.warning(f"Selected parcel metrics error: {exc}")
 
-    # Location Details Section
-    st.markdown("### 📍 Farm Location Details")
-    lc1, lc2, lc3, lc4 = st.columns(4)
-    lc1.metric("Sector (Umurenge)", sector if sector != "All Sectors" else "Not specified")
-    lc2.metric("Cell (Akagari)", cell or "Not specified")
-    lc3.metric("Village (Umudugudu)", village or ("All villages" if cell else "Not specified"))
-    lc4.metric("UPI Parcel ID", upi or "Draw on map")
+    with st.expander(_t("technical") + " · NDVI", expanded=False):
+        # Location Details Section
+        st.markdown("### " + _t("location_details"))
+        lc1, lc2, lc3, lc4 = st.columns(4)
+        lc1.metric(_t("sector"), sector if sector != "All Sectors" else _t("not_specified"))
+        lc2.metric(_t("cell"), cell or _t("not_specified"))
+        lc3.metric(_t("village"), village or (_t("all_villages") if cell else _t("not_specified")))
+        lc4.metric("UPI", upi or "—")
 
-    # Plot analytics based on drawn geometry (same stats as selected field)
-    plot_z_val: float | None = None
-    if map_data and map_data.get("last_active_drawing"):
-        drawing = map_data["last_active_drawing"]
-        try:
-            geom_type = drawing["geometry"]["type"]
-            coords    = drawing["geometry"]["coordinates"]
-            farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
-            if ndvi_anomaly is not None:
-                stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
-                st.session_state["last_parcel_stats"] = stats
-                plot_z_val = stats["median_z"]
-                _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
-                if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
-                    st.warning(
-                        "No clear cropland pixels inside the drawn boundary "
-                        "in this date range — widen the dates or check the "
-                        "boundary covers cropland."
+        # Plot analytics based on drawn geometry (same stats as selected field)
+        plot_z_val: float | None = None
+        if map_data and map_data.get("last_active_drawing"):
+            drawing = map_data["last_active_drawing"]
+            try:
+                geom_type = drawing["geometry"]["type"]
+                coords    = drawing["geometry"]["coordinates"]
+                farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
+                if ndvi_anomaly is not None:
+                    stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
+                    st.session_state["last_parcel_stats"] = stats
+                    plot_z_val = stats["median_z"]
+                    _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
+                    if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
+                        st.warning(
+                            "No clear cropland pixels inside the drawn boundary "
+                            "in this date range — widen the dates or check the "
+                            "boundary covers cropland."
+                        )
+                else:
+                    st.info("Drawn boundary received, but no stress image is available for this date range.")
+            except Exception as exc:
+                st.warning(f"Plot metrics error: {exc}")
+
+        st.markdown("---")
+
+        # Time-Series + Agronomic Advisory
+        chart_col, advisory_col = st.columns([2, 1])
+
+        with chart_col:
+            st.subheader(f"📈 Cropland NDVI — {location_label}  ({season_label})")
+            try:
+                with st.spinner("Fetching time-series…"):
+                    ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell, village_id)
+
+                if ts_df.empty:
+                    st.info(ts_reason or "No Sentinel-2 observations in the selected range.")
+                else:
+                    # Points + line: a single weekly composite must still be
+                    # visible (a lone line-chart point draws nothing).
+                    chart_df = ts_df[["NDVI", "Seasonal Baseline"]].reset_index()
+                    long_df = chart_df.melt(
+                        id_vars="date", var_name="Series", value_name="NDVI value",
                     )
-            else:
-                st.info("Drawn boundary received, but no stress image is available for this date range.")
-        except Exception as exc:
-            st.warning(f"Plot metrics error: {exc}")
+                    st.scatter_chart(
+                        long_df, x="date", y="NDVI value", color="Series",
+                        y_label="NDVI",
+                    )
+                    if len(ts_df) > 1:
+                        st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
+                    if ts_reason:
+                        st.caption(ts_reason)
+                    st.caption(
+                        f"Cropland NDVI, weekly median composites "
+                        f"({len(ts_df)} point{'s' if len(ts_df) != 1 else ''}) · "
+                        f"Baseline = {season_label} median 2019–2024 "
+                        f"({round(ts_baseline, 3)})."
+                    )
+            except Exception as exc:
+                st.warning(f"Time-series error: {exc}")
 
-    st.markdown("---")
+        with advisory_col:
+            st.subheader("💡 Agronomic Advisory")
+            # Evidence panel — explains WHY the alert is firing
+            with st.expander("🔍 Why is this alert firing?", expanded=stress_pct > HIGH_ALERT_PCT):
+                st.markdown("**Evidence summary:**")
+                ev = []
+                if stress_pct > HIGH_ALERT_PCT:
+                    ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ threshold (app high-alert band: >15%; validate locally before acting)")
+                elif stress_pct > MODERATE_ALERT_PCT:
+                    ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ (moderate concern)")
+                else:
+                    ev.append(f"• **NDVI Z-score:** {stress_pct}% stressed — within normal seasonal variation")
 
-    # Time-Series + Agronomic Advisory
-    chart_col, advisory_col = st.columns([2, 1])
+                if ndmi_mean < -0.15:
+                    ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — significant vegetation water deficit detected")
+                elif ndmi_mean < -0.05:
+                    ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — mild reduction in vegetation water content")
+                else:
+                    ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — vegetation water content within normal range")
 
-    with chart_col:
-        st.subheader(f"📈 Cropland NDVI — {location_label}  ({season_label})")
-        try:
-            with st.spinner("Fetching time-series…"):
-                ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell, village_id)
+                if rain_pct is None:
+                    ev.append("• **Rainfall:** not computed for this window — do not treat as zero")
+                elif rain_pct < -20:
+                    ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — corroborates crop stress")
+                elif rain_pct < -10:
+                    ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — possible contributing factor")
+                else:
+                    ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — rainfall not a primary stress driver")
 
-            if ts_df.empty:
-                st.info(ts_reason or "No Sentinel-2 observations in the selected range.")
-            else:
-                # Points + line: a single weekly composite must still be
-                # visible (a lone line-chart point draws nothing).
-                chart_df = ts_df[["NDVI", "Seasonal Baseline"]].reset_index()
-                long_df = chart_df.melt(
-                    id_vars="date", var_name="Series", value_name="NDVI value",
-                )
-                st.scatter_chart(
-                    long_df, x="date", y="NDVI value", color="Series",
-                    y_label="NDVI",
-                )
-                if len(ts_df) > 1:
-                    st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
-                if ts_reason:
-                    st.caption(ts_reason)
-                st.caption(
-                    f"Cropland NDVI, weekly median composites "
-                    f"({len(ts_df)} point{'s' if len(ts_df) != 1 else ''}) · "
-                    f"Baseline = {season_label} median 2019–2024 "
-                    f"({round(ts_baseline, 3)})."
-                )
-        except Exception as exc:
-            st.warning(f"Time-series error: {exc}")
+                if n_images < 3:
+                    ev.append(f"• **⚠️ Confidence:** Only {n_images} Sentinel-2 scene(s) in window — interpret with caution")
+                else:
+                    ev.append(f"• **Confidence:** Based on {n_images} Sentinel-2 scenes in window, SCL cloud/shadow pixels masked")
 
-    with advisory_col:
-        st.subheader("💡 Agronomic Advisory")
-        # Evidence panel — explains WHY the alert is firing
-        with st.expander("🔍 Why is this alert firing?", expanded=stress_pct > HIGH_ALERT_PCT):
-            st.markdown("**Evidence summary:**")
-            ev = []
+                ev.append(f"• **Baseline:** {season_label} mean NDVI 2019–2024 = {round(baseline_mean,3)} (current window is a median; z-score uses baseline mean/std)")
+                for e in ev:
+                    st.markdown(e)
             if stress_pct > HIGH_ALERT_PCT:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ threshold (app high-alert band: >15%; validate locally before acting)")
+                st.warning(f"**🔴 High Alert:** {stress_km2} km² (**{stress_pct}% of cropland**) under severe stress.")
+                st.markdown("- **Field inspection:** Dispatch extension agents.\n- **Irrigation:** Prioritise deficit zones.\n- **Fertiliser:** Check nitrogen in stressed parcels.")
             elif stress_pct > MODERATE_ALERT_PCT:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ (moderate concern)")
+                st.info(f"**🟡 Moderate Alert:** {stress_km2} km² ({stress_pct}% of cropland) showing stress.")
+                st.markdown("- **Spot checks:** Visit highlighted cells within the week.\n- **Cross-check:** Compare with CHIRPS rainfall layer.")
             else:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% stressed — within normal seasonal variation")
-
-            if ndmi_mean < -0.15:
-                ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — significant vegetation water deficit detected")
-            elif ndmi_mean < -0.05:
-                ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — mild reduction in vegetation water content")
-            else:
-                ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — vegetation water content within normal range")
-
-            if rain_pct is None:
-                ev.append("• **Rainfall:** not computed for this window — do not treat as zero")
-            elif rain_pct < -20:
-                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — corroborates crop stress")
-            elif rain_pct < -10:
-                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — possible contributing factor")
-            else:
-                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — rainfall not a primary stress driver")
-
-            if n_images < 3:
-                ev.append(f"• **⚠️ Confidence:** Only {n_images} Sentinel-2 scene(s) in window — interpret with caution")
-            else:
-                ev.append(f"• **Confidence:** Based on {n_images} Sentinel-2 scenes in window, SCL cloud/shadow pixels masked")
-
-            ev.append(f"• **Baseline:** {season_label} mean NDVI 2019–2024 = {round(baseline_mean,3)} (current window is a median; z-score uses baseline mean/std)")
-            for e in ev:
-                st.markdown(e)
-        if stress_pct > HIGH_ALERT_PCT:
-            st.warning(f"**🔴 High Alert:** {stress_km2} km² (**{stress_pct}% of cropland**) under severe stress.")
-            st.markdown("- **Field inspection:** Dispatch extension agents.\n- **Irrigation:** Prioritise deficit zones.\n- **Fertiliser:** Check nitrogen in stressed parcels.")
-        elif stress_pct > MODERATE_ALERT_PCT:
-            st.info(f"**🟡 Moderate Alert:** {stress_km2} km² ({stress_pct}% of cropland) showing stress.")
-            st.markdown("- **Spot checks:** Visit highlighted cells within the week.\n- **Cross-check:** Compare with CHIRPS rainfall layer.")
-        else:
-            st.success(f"**🟢 Stable:** {stress_pct}% cropland stressed — within normal variation.")
-            st.markdown("- **Routine monitoring:** Continue bi-weekly tracking.")
+                st.success(f"**🟢 Stable:** {stress_pct}% cropland stressed — within normal variation.")
+                st.markdown("- **Routine monitoring:** Continue bi-weekly tracking.")
 
     # Farmer Summary & Export Options
     st.markdown("---")
-    st.subheader("🌾 Farmer-Friendly Summary (Amakuru y'Ubuhinzi)")
+    st.subheader(_t("farmer_summary"))
     fc1, fc2 = st.columns(2)
     with fc1:
-        st.markdown("#### 🚦 Simple Field Status")
+        st.markdown("#### " + _t("field_status"))
         if plot_z_val is not None:
             if plot_z_val < SEVERE_STRESS_ZSCORE:
                 st.error("🔴 **Urgent:** Heavy crop stress. Check moisture or pests immediately.")
@@ -2196,7 +2358,7 @@ def main() -> None:
             st.info("💡 Draw your farm boundary on the map for a personalised health check.")
 
     with fc2:
-        st.markdown("#### 📱 Extension Alert")
+        st.markdown("#### " + _t("extension_alert"))
         sms = f"Agri-Scan [{location_label}] {season_label}: "
         if stress_pct > HIGH_ALERT_PCT:
             sms += f"🔴 {stress_pct}% of cropland under severe Z-score stress. Contact agronomist."
@@ -2213,7 +2375,7 @@ def main() -> None:
 
     # ── Exports ───────────────────────────────────────────────────────────────
     st.sidebar.markdown("---")
-    st.sidebar.header("📥 Export")
+    st.sidebar.header(_t("export_header"))
     try:
         st.sidebar.download_button(
             "⬇ Boundary (GeoJSON)",
