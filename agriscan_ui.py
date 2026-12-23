@@ -70,6 +70,14 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_clear_pixels": "Amapikiseli agaragara neza (10 m)",
         "parcel_median_z": "Z-score yo hagati",
         "parcel_stressed": "Ibyagaragaye mu kaga",
+        "parcel_coverage": "Igice cyagaragaye neza",
+        "parcel_not_enough": "⚠️ Igice cyagaragaye neza ni gito cyane — nta gisubizo gihamye kuri uyu murima muri iki gihe.",
+        "parcel_last_clear": "Iheruka kubona neza (hagati)",
+        "parcel_oldest_clear": "Iya kera kurusha izindi yakoreshejwe",
+        "parcel_analytics_title": "🎯 Isesengura ry'umurima wahisemo",
+        "parcel_scanning": "Turimo gusuzuma umurima wahisemo…",
+        "field_analytics_title": "🎯 Isesengura ry'umurima wahisemo (FTW — uburyo bw'inyongera, si umurima wemewe)",
+        "drawn_plot_title": "🎯 Isesengura ry'ahantu washushanyije",
         "coverage_most": "Umurima wose wagaragaye neza.",
         "coverage_part": "Ibicu byahishe igice cy'umurima — ibisubizo ni iby'igice cyagaragaye.",
         "coverage_much": "Ibicu byahishe umurima cyane — ibisubizo ni ibyo kwitondera.",
@@ -170,6 +178,14 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_clear_pixels": "Clear pixels (10 m)",
         "parcel_median_z": "Median Z-score",
         "parcel_stressed": "Share stressed",
+        "parcel_coverage": "Share of parcel seen clearly",
+        "parcel_not_enough": "⚠️ Less than half of this parcel was seen clearly — no firm verdict for this parcel in this window.",
+        "parcel_last_clear": "Last clear view (median)",
+        "parcel_oldest_clear": "Oldest clear view used",
+        "parcel_analytics_title": "🎯 Selected Parcel Analytics",
+        "parcel_scanning": "Scanning the selected parcel…",
+        "field_analytics_title": "🎯 Selected Field Analytics (FTW predicted field — backup, not a cadastral parcel)",
+        "drawn_plot_title": "🎯 Drawn Plot Analytics",
         "coverage_most": "Most of the field was seen clearly.",
         "coverage_part": "Clouds hid part of the field — result covers the part seen.",
         "coverage_much": "Clouds hid much of the field — treat the result with caution.",
@@ -216,8 +232,16 @@ HIGH_ALERT_PCT = 15.0
 MODERATE_ALERT_PCT = 5.0
 
 # Latest-clear compositing window (days) and staleness thresholds.
+# Area summaries keep the 20-day trailing window inside the selected
+# dates. A selected/drawn parcel gets a stronger time fill (Nshuti,
+# 23 Dec 2026): look back up to 30 days from the end date -- including
+# before the selected start -- for the most recent clear view of each
+# pixel. Every filled pixel is a real observation; pixels with no
+# clear view in 30 days stay empty, and age lowers confidence below.
 LATEST_CLEAR_WINDOW_DAYS = 20
+PARCEL_LATEST_CLEAR_WINDOW_DAYS = 30
 STALE_MEDIAN_AGE_DAYS = 12
+VERY_STALE_MEDIAN_AGE_DAYS = 20
 LOW_CLEAR_COVERAGE_PCT = 50.0
 
 
@@ -276,6 +300,130 @@ def age_phrase(lang: str, median_age_days: float | None) -> str | None:
     if days <= 0:
         return label(lang, "today")
     return f"{days} {label(lang, 'days_ago')}"
+
+
+PARCEL_MIN_CLEAR_COVERAGE_PCT = 50.0
+
+
+def parcel_bounds(feature: dict,
+                  min_span_deg: float = 0.0004) -> list | None:
+    """Leaflet bounds [[south, west], [north, east]] for a parcel.
+
+    Tiny parcels are expanded to a minimum span (~45 m) so fitBounds
+    frames the parcel with a little context instead of zooming to a
+    point. None when the feature has no usable coordinates.
+    """
+    coords: list = []
+
+    def _walk(obj):
+        if isinstance(obj, (list, tuple)):
+            if len(obj) == 2 and all(
+                    isinstance(v, (int, float)) for v in obj):
+                coords.append(obj)
+            else:
+                for item in obj:
+                    _walk(item)
+
+    _walk((feature.get("geometry") or {}).get("coordinates", []))
+    if not coords:
+        return None
+    west = min(c[0] for c in coords)
+    east = max(c[0] for c in coords)
+    south = min(c[1] for c in coords)
+    north = max(c[1] for c in coords)
+    if east - west < min_span_deg:
+        mid = (west + east) / 2
+        west, east = mid - min_span_deg / 2, mid + min_span_deg / 2
+    if north - south < min_span_deg:
+        mid = (south + north) / 2
+        south, north = mid - min_span_deg / 2, mid + min_span_deg / 2
+    return [[south, west], [north, east]]
+
+
+def parcel_identity(feature: dict) -> str:
+    """Stable identity for a selected parcel/field.
+
+    UPI (LAIS) or id (FTW) when present, else the rounded bounds.
+    Used to zoom to a parcel once when it is newly selected, not on
+    every rerun.
+    """
+    props = feature.get("properties") or {}
+    for key in ("upi", "id"):
+        if props.get(key):
+            return f"{props.get('source') or 'parcel'}:{props[key]}"
+    bounds = parcel_bounds(feature)
+    if bounds is None:
+        return "parcel:unknown"
+    flat = [round(v, 6) for pair in bounds for v in pair]
+    return "parcel:bounds:" + ",".join(str(v) for v in flat)
+
+
+def parcel_view(feature: dict) -> tuple[list, int] | None:
+    """(center, zoom) framing a parcel, for st_folium center/zoom.
+
+    Zoom from the parcel's span: ~45 m minimum span (parcel_bounds)
+    frames at 18; each doubling of span drops one zoom level. Capped
+    15-18 so a large parcel still fills the map and a tiny one is not
+    zoomed past the basemap's useful detail. None without coordinates.
+    """
+    bounds = parcel_bounds(feature)
+    if bounds is None:
+        return None
+    (south, west), (north, east) = bounds
+    span = max(north - south, east - west)
+    zoom = 18
+    threshold = 0.0008
+    while span > threshold and zoom > 15:
+        zoom -= 1
+        threshold *= 2
+    return ([(south + north) / 2, (west + east) / 2], zoom)
+
+
+def parcel_coverage(clear_pixels: int | None,
+                    area_ha: float | None) -> dict:
+    """Clear-pixel coverage of a selected parcel at 10 m pixels.
+
+    One 10 m pixel covers 100 m2, so 1 ha holds about 100 pixels.
+    Coverage is capped at 100% (edge pixels can make the raw count
+    exceed the area estimate on small/irregular parcels). Below
+    PARCEL_MIN_CLEAR_COVERAGE_PCT the parcel gets no firm verdict:
+    the stressed share would describe only the seen part.
+    """
+    if not area_ha or area_ha <= 0:
+        return {"total_pixels_est": None, "coverage_pct": None,
+                "enough_clear": False}
+    total = max(1, round(area_ha * 100))
+    if clear_pixels is None:
+        return {"total_pixels_est": total, "coverage_pct": None,
+                "enough_clear": False}
+    pct = round(min(100.0, 100.0 * clear_pixels / total), 1)
+    return {"total_pixels_est": total, "coverage_pct": pct,
+            "enough_clear": pct >= PARCEL_MIN_CLEAR_COVERAGE_PCT}
+
+
+def parcel_confidence_level(clear_pixels: int | None,
+                            median_age_days: float | None = None,
+                            coverage_pct: float | None = None) -> str:
+    """Parcel confidence: 'moderate' | 'low' | 'indicative'.
+
+    Base from clear-pixel count (10 m pixels; edge mixing matters on
+    small parcels). Confidence falls as the time fill ages: median
+    last-clear age over STALE_MEDIAN_AGE_DAYS drops one level, over
+    VERY_STALE_MEDIAN_AGE_DAYS drops another. Coverage below half the
+    parcel is indicative only, matching the no-firm-verdict rule.
+    Unknown age/coverage changes nothing.
+    """
+    if not clear_pixels or clear_pixels < 10:
+        return "indicative"
+    level = 2 if clear_pixels >= 30 else 1  # 2 moderate, 1 low, 0 indicative
+    if median_age_days is not None:
+        if median_age_days > VERY_STALE_MEDIAN_AGE_DAYS:
+            level -= 2
+        elif median_age_days > STALE_MEDIAN_AGE_DAYS:
+            level -= 1
+    if coverage_pct is not None and coverage_pct < PARCEL_MIN_CLEAR_COVERAGE_PCT:
+        level = 0
+    return {2: "moderate", 1: "low", 0: "indicative"}[max(0, level)]
 
 
 def coverage_key(clear_pixels: int | None) -> str:
