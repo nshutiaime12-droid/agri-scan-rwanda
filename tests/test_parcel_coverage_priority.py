@@ -164,3 +164,36 @@ class ParcelTitleAndZoomTests(unittest.TestCase):
         self.assertEqual(a, b)
         other = [[31.0, -2.0], [31.01, -2.0], [31.01, -1.99], [31.0, -2.0]]
         self.assertNotEqual(a, parcel_identity(self._feature(other)))
+
+
+class ParcelViewTests(unittest.TestCase):
+    """One-shot st_folium center/zoom framing (zoom bug, 24 Dec 2026)."""
+
+    def _feature(self, coords):
+        return {"type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": [coords]},
+                "properties": {}}
+
+    def test_tiny_parcel_centre_and_max_zoom(self):
+        from agriscan_ui import parcel_view
+        f = self._feature([[30.0, -2.0], [30.0002, -2.0],
+                           [30.0002, -1.9998], [30.0, -2.0]])
+        center, zoom = parcel_view(f)
+        self.assertAlmostEqual(center[0], -1.9999, places=4)
+        self.assertAlmostEqual(center[1], 30.0001, places=4)
+        self.assertEqual(zoom, 18)
+
+    def test_larger_parcel_lower_zoom_capped(self):
+        from agriscan_ui import parcel_view
+        f = self._feature([[30.0, -2.0], [30.02, -2.0],
+                           [30.02, -1.98], [30.0, -2.0]])
+        _center, zoom = parcel_view(f)
+        self.assertEqual(zoom, 15)
+
+    def test_none_without_coords(self):
+        from agriscan_ui import parcel_view
+        self.assertIsNone(parcel_view({}))
+
+    def test_scanning_label_both_languages(self):
+        self.assertIn("parcel_scanning", LABELS["rw"])
+        self.assertIn("parcel_scanning", LABELS["en"])

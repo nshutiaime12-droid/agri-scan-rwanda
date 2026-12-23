@@ -1,3 +1,4 @@
+import hashlib
 import html
 import os
 import json
@@ -21,7 +22,7 @@ from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PARCEL_LATEST_CLEAR_WINDOW_DAYS, PROVINCES,
     age_phrase, confidence_level, coverage_key, label as _label,
     parcel_bounds, parcel_confidence_level, parcel_coverage,
-    parcel_identity, precomputed_summary,
+    parcel_identity, parcel_view, precomputed_summary,
     province_of_district,
     verdict_keys,
 )
@@ -497,6 +498,7 @@ def compute_ndvi_anomaly(
     cropland_only: bool = True,
     latest_clear_window_days: int = LATEST_CLEAR_WINDOW_DAYS,
     latest_clear_before_start: bool = False,
+    summary_stats: bool = True,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
     Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean,
@@ -643,6 +645,12 @@ def compute_ndvi_anomaly(
         }
     except Exception as exc:  # seasonal summary still valid
         clear_info = {"error": str(exc)}
+
+    if not summary_stats:
+        # Parcel mode needs only the z image + clear_info. The three
+        # summary reductions below each force another EE computation
+        # over the parcel and their values are discarded by the caller.
+        return z_score, 0.0, 0.0, 0.0, 0.0, n_images, clear_info
 
     # NDMI anomaly — vegetation water content change vs baseline
     ndmi_baseline_mean = mean_img.select("NDMI")
@@ -1300,6 +1308,10 @@ def find_field_at(features: list[dict], lon: float, lat: float) -> dict | None:
     """Smallest parcel polygon containing the clicked point, or None."""
     best, best_area = None, None
     for feature in features:
+        bbox = _feature_bbox(feature)
+        if bbox and not (bbox[0] <= lon <= bbox[2]
+                         and bbox[1] <= lat <= bbox[3]):
+            continue
         geom = feature.get("geometry", {})
         polygons = []
         if geom.get("type") == "Polygon":
@@ -1333,19 +1345,26 @@ def parcel_confidence(clear_pixels: int | None,
     return "🟢 Moderate confidence (still 10 m pixels; check edges/intercropping)"
 
 
-def _parcel_z_key(geom: ee.Geometry, start: date, end: date) -> str:
-    try:
-        geom_key = json.dumps(geom.getInfo(), sort_keys=True)
-    except Exception:
-        geom_key = str(geom)
-    return f"parcel_z30|{hash(geom_key)}|{start}|{end}"
+def _parcel_z_key(identity: str, start: date, end: date) -> str:
+    """Cache key from parcel identity + dates. No EE getInfo: the old
+    key serialised the geometry via geom.getInfo() on EVERY map render
+    (cache peek) and every stats call -- a network round-trip per rerun
+    just to look in the cache."""
+    return f"parcel_z30|{identity}|{start}|{end}"
 
 
-def get_parcel_z_image(geom: ee.Geometry, start: date, end: date):
+def _geometry_identity(geometry: dict) -> str:
+    """Stable identity for a drawn geometry, hashed locally."""
+    raw = json.dumps(geometry, sort_keys=True).encode()
+    return "drawn:" + hashlib.sha256(raw).hexdigest()[:16]
+
+
+def get_parcel_z_image(geom: ee.Geometry, start: date, end: date,
+                       identity: str):
     """Z-score image for ONE selected/drawn parcel, cropland mask off.
 
-    Cached per geometry+dates in session state (EE image objects are
-    not picklable, so no cache_data). Returns (z_image, clear_info);
+    Cached per parcel identity+dates in session state (EE image objects
+    are not picklable, so no cache_data). Returns (z_image, clear_info);
     z_image is None when no clear scenes fall in the window. Stronger
     time fill (Nshuti, 23 Dec 2026): each pixel uses its most recent
     clear view from up to 30 days before the end date, including
@@ -1353,21 +1372,48 @@ def get_parcel_z_image(geom: ee.Geometry, start: date, end: date):
     those 30 days (persistent cloud/shadow) stay empty -- genuinely
     unseen, reported via coverage/age, never invented.
     """
-    key = _parcel_z_key(geom, start, end)
+    key = _parcel_z_key(identity, start, end)
     hit = st.session_state.get(key)
     if hit is not None:
         return hit
     z_img, _km2, _base, _ndmi, _rain, _n, clear_info = compute_ndvi_anomaly(
         geom, start, end, scale=10, cropland_only=False,
         latest_clear_window_days=PARCEL_LATEST_CLEAR_WINDOW_DAYS,
-        latest_clear_before_start=True)
+        latest_clear_before_start=True, summary_stats=False)
     result = (z_img, clear_info)
-    # Keep at most a few parcel images per session.
-    for old in [k for k in list(st.session_state.keys())
-                if str(k).startswith("parcel_z")][:8]:
-        st.session_state.pop(old, None)
     st.session_state[key] = result
+    # Keep the most recent few parcel images. The old code popped the
+    # first 8 parcel_z keys on EVERY new compute, wiping the cache of
+    # previously selected parcels -- reselecting one recomputed the
+    # full Earth Engine graph. Evict only beyond the cap, oldest first
+    # (session-state insertion order).
+    z_keys = [k for k in st.session_state.keys()
+              if str(k).startswith("parcel_z30|")]
+    for old in z_keys[:-8]:
+        st.session_state.pop(old, None)
     return result
+
+
+def get_parcel_stats(identity: str, z_image, geom: ee.Geometry,
+                     clear_info: dict | None, start: date,
+                     end: date) -> dict:
+    """compute_parcel_stats, cached per parcel identity+dates.
+
+    Uncached, every rerun (any widget, officer tab, map click) forced
+    a fresh EE getInfo for the selected parcel. Returns a copy so
+    callers adding clear_info/upi never mutate the cached dict.
+    """
+    key = f"parcel_stats|{identity}|{start}|{end}"
+    hit = st.session_state.get(key)
+    if hit is not None:
+        return dict(hit)
+    stats = compute_parcel_stats(z_image, geom, clear_info=clear_info)
+    st.session_state[key] = stats
+    stat_keys = [k for k in st.session_state.keys()
+                 if str(k).startswith("parcel_stats|")]
+    for old in stat_keys[:-8]:
+        st.session_state.pop(old, None)
+    return dict(stats)
 
 
 def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry,
@@ -2333,6 +2379,12 @@ def main() -> None:
                 if _ub:
                     map_center = [(_ub[1] + _ub[3]) / 2, (_ub[0] + _ub[2]) / 2]
                     zoom_level = 18
+                _prev_upi = st.session_state.get("selected_field")
+                if (_prev_upi is None or parcel_identity(_prev_upi)
+                        != parcel_identity(upi_feature)):
+                    _view = parcel_view(upi_feature)
+                    if _view:
+                        st.session_state["pending_parcel_view"] = _view
                 st.session_state["selected_field"] = upi_feature
                 _p = upi_feature.get("properties", {})
                 st.success(
@@ -2553,7 +2605,7 @@ def main() -> None:
             # inside the selected parcel; cloud/shadow stays empty.
             try:
                 _cached = st.session_state.get(_parcel_z_key(
-                    ee.Geometry(selected_field["geometry"]),
+                    parcel_identity(selected_field),
                     start_date, end_date))
                 if _cached and _cached[0] is not None:
                     add_ee_layer(
@@ -2572,26 +2624,6 @@ def main() -> None:
                     "fillColor": "#ff0000", "fillOpacity": 0.15,
                 },
             ).add_to(fmap)
-            # Zoom to the parcel once when it is newly selected (click
-            # or UPI), like the village flight. Identity-keyed, so
-            # later reruns/clicks never re-fly or fight the user's own
-            # pan/zoom; saved centre/zoom preset to the parcel so the
-            # next rerun starts framed on it. Added after the village
-            # flight, so a parcel selection wins over the area view.
-            _parcel_id = parcel_identity(selected_field)
-            if st.session_state.get("flown_to_parcel_key") != _parcel_id:
-                _pb = parcel_bounds(selected_field)
-                if _pb:
-                    st.session_state["flown_to_parcel_key"] = _parcel_id
-                    fmap.add_child(_FlyToVillage(
-                        _pb, max_zoom=18, duration=1.2))
-                    # Fallback if streamlit-folium drops the custom JS.
-                    fmap.fit_bounds(_pb, padding=(40, 40), max_zoom=18)
-                    st.session_state["map_center"] = [
-                        (_pb[0][0] + _pb[1][0]) / 2,
-                        (_pb[0][1] + _pb[1][1]) / 2]
-                    st.session_state["map_zoom"] = 17
-
         folium.LayerControl(collapsed=False).add_to(fmap)
         fmap.get_root().html.add_child(folium.Element(NDVI_LEGEND_HTML))
 
@@ -2601,10 +2633,49 @@ def main() -> None:
             draw_options={"polyline": False, "rectangle": True, "polygon": True, "circle": False, "marker": True, "circlemarker": False},
         ).add_to(fmap)
 
+        # One-shot map view for a newly selected parcel. Diagnosis
+        # (24 Dec 2026): with a stable component key, streamlit-folium
+        # diffs the folium object and preserves the frontend map state,
+        # so a new MacroElement flyToBounds / fit_bounds / location in
+        # the folium object does not reliably move the live map -- and
+        # flown_to_parcel_key was set before any confirmation, so it
+        # never retried. The supported route is st_folium's own
+        # center/zoom arguments. They are passed ONLY on the render
+        # after a new selection (pending view consumed here), so later
+        # reruns pass None and never fight the user's pan/zoom.
+        _pending_view = st.session_state.pop("pending_parcel_view", None)
         map_data = st_folium(
             fmap, use_container_width=True, height=540, key="farm_map",
+            center=_pending_view[0] if _pending_view else None,
+            zoom=_pending_view[1] if _pending_view else None,
             returned_objects=["last_active_drawing", "last_clicked"],
         )
+        # Process a parcel click IMMEDIATELY, before the area summary:
+        # the old order ran summary/rain/total/verdict first, then
+        # reran and did it all again, so one click paid two full
+        # script passes. A new parcel now reruns straight away; the
+        # framed render computes summary + parcel stats once.
+        # last_clicked persists across reruns, so remember the exact
+        # click already handled -- no repeated find_field_at scan over
+        # up to 2,000 parcels, no rerun loop.
+        if show_parcels and parcel_features and map_data \
+                and map_data.get("last_clicked"):
+            _clicked = map_data["last_clicked"]
+            _click_key = (round(_clicked["lng"], 7),
+                          round(_clicked["lat"], 7))
+            if st.session_state.get("handled_click_key") != _click_key:
+                st.session_state["handled_click_key"] = _click_key
+                _found = find_field_at(parcel_features, _clicked["lng"],
+                                       _clicked["lat"])
+                if _found is not None:
+                    _prev = st.session_state.get("selected_field")
+                    if (_prev is None or parcel_identity(_prev)
+                            != parcel_identity(_found)):
+                        st.session_state["selected_field"] = _found
+                        _view = parcel_view(_found)
+                        if _view:
+                            st.session_state["pending_parcel_view"] = _view
+                        st.rerun()
         # Pan/zoom deliberately not returned: returning centre/zoom made
         # every map move rerun the whole app (summary, parcels, officer
         # tab) -- the main "feels slow" cost. Clicks/drawings still
@@ -2708,30 +2779,16 @@ def main() -> None:
             if st.session_state.get("ndvi_layer_added_for") != _layer_key:
                 st.session_state["ndvi_layer_added_for"] = _layer_key
                 st.rerun()  # cache hit: redraw map with NDVI overlay, no re-fly
-        # Click-to-select a parcel (LAIS) or backup predicted field (FTW)
-        if show_parcels and parcel_features and map_data and map_data.get("last_clicked"):
-            clicked = map_data["last_clicked"]
-            found = find_field_at(parcel_features, clicked["lng"], clicked["lat"])
-            if found is not None:
-                _prev = st.session_state.get("selected_field")
-                st.session_state["selected_field"] = found
-                selected_field = found
-                if (_prev is None
-                        or parcel_identity(_prev) != parcel_identity(found)):
-                    # The map above already rendered without this
-                    # parcel; rerun once so it re-renders framed on
-                    # the parcel (zoom block at map render). Same
-                    # parcel again: no rerun, no loop -- last_clicked
-                    # persists across reruns, identity stops repeats.
-                    st.rerun()
         if selected_field and ndvi_anomaly is not None:
             try:
                 field_geom = ee.Geometry(selected_field["geometry"])
-                _pz, _pclear = get_parcel_z_image(
-                    field_geom, start_date, end_date)
-                _parcel_stats = compute_parcel_stats(
-                    _pz if _pz is not None else ndvi_anomaly, field_geom,
-                    clear_info=_pclear)
+                _pid = parcel_identity(selected_field)
+                with st.spinner(_t("parcel_scanning")):
+                    _pz, _pclear = get_parcel_z_image(
+                        field_geom, start_date, end_date, _pid)
+                    _parcel_stats = get_parcel_stats(
+                        _pid, _pz if _pz is not None else ndvi_anomaly,
+                        field_geom, _pclear, start_date, end_date)
                 _parcel_stats["clear_info"] = _pclear
                 _props = selected_field.get("properties", {})
                 _parcel_stats["upi"] = _props.get("upi")
@@ -2759,7 +2816,8 @@ def main() -> None:
                         f"{LAIS_ATTRIBUTION}")
                 if st.button("Clear selected parcel"):
                     st.session_state.pop("selected_field", None)
-                    st.session_state.pop("flown_to_parcel_key", None)
+                    st.session_state.pop("pending_parcel_view", None)
+                    st.session_state.pop("handled_click_key", None)
                     st.rerun()
             except Exception as exc:
                 st.warning(f"Selected parcel metrics error: {exc}")
@@ -2840,11 +2898,14 @@ def main() -> None:
                     coords    = drawing["geometry"]["coordinates"]
                     farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
                     if ndvi_anomaly is not None:
-                        _pz, _pclear = get_parcel_z_image(
-                            farm_geom, start_date, end_date)
-                        stats = compute_parcel_stats(
-                            _pz if _pz is not None else ndvi_anomaly,
-                            farm_geom, clear_info=_pclear)
+                        _did = _geometry_identity(drawing["geometry"])
+                        with st.spinner(_t("parcel_scanning")):
+                            _pz, _pclear = get_parcel_z_image(
+                                farm_geom, start_date, end_date, _did)
+                            stats = get_parcel_stats(
+                                _did,
+                                _pz if _pz is not None else ndvi_anomaly,
+                                farm_geom, _pclear, start_date, end_date)
                         stats["clear_info"] = _pclear
                         st.session_state["last_parcel_stats"] = stats
                         plot_z_val = stats["median_z"]

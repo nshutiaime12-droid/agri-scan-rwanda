@@ -75,6 +75,7 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_last_clear": "Iheruka kubona neza (hagati)",
         "parcel_oldest_clear": "Iya kera kurusha izindi yakoreshejwe",
         "parcel_analytics_title": "🎯 Isesengura ry'umurima wahisemo",
+        "parcel_scanning": "Turimo gusuzuma umurima wahisemo…",
         "field_analytics_title": "🎯 Isesengura ry'umurima wahisemo (FTW — uburyo bw'inyongera, si umurima wemewe)",
         "drawn_plot_title": "🎯 Isesengura ry'ahantu washushanyije",
         "coverage_most": "Umurima wose wagaragaye neza.",
@@ -182,6 +183,7 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_last_clear": "Last clear view (median)",
         "parcel_oldest_clear": "Oldest clear view used",
         "parcel_analytics_title": "🎯 Selected Parcel Analytics",
+        "parcel_scanning": "Scanning the selected parcel…",
         "field_analytics_title": "🎯 Selected Field Analytics (FTW predicted field — backup, not a cadastral parcel)",
         "drawn_plot_title": "🎯 Drawn Plot Analytics",
         "coverage_most": "Most of the field was seen clearly.",
@@ -354,6 +356,27 @@ def parcel_identity(feature: dict) -> str:
         return "parcel:unknown"
     flat = [round(v, 6) for pair in bounds for v in pair]
     return "parcel:bounds:" + ",".join(str(v) for v in flat)
+
+
+def parcel_view(feature: dict) -> tuple[list, int] | None:
+    """(center, zoom) framing a parcel, for st_folium center/zoom.
+
+    Zoom from the parcel's span: ~45 m minimum span (parcel_bounds)
+    frames at 18; each doubling of span drops one zoom level. Capped
+    15-18 so a large parcel still fills the map and a tiny one is not
+    zoomed past the basemap's useful detail. None without coordinates.
+    """
+    bounds = parcel_bounds(feature)
+    if bounds is None:
+        return None
+    (south, west), (north, east) = bounds
+    span = max(north - south, east - west)
+    zoom = 18
+    threshold = 0.0008
+    while span > threshold and zoom > 15:
+        zoom -= 1
+        threshold *= 2
+    return ([(south + north) / 2, (west + east) / 2], zoom)
 
 
 def parcel_coverage(clear_pixels: int | None,
