@@ -18,8 +18,9 @@ from streamlit_folium import st_folium
 from supabase import create_client, Client
 
 from agriscan_ui import (
-    LATEST_CLEAR_WINDOW_DAYS, PROVINCES, age_phrase, confidence_level,
-    coverage_key, label as _label, parcel_coverage, precomputed_summary,
+    LATEST_CLEAR_WINDOW_DAYS, PARCEL_LATEST_CLEAR_WINDOW_DAYS, PROVINCES,
+    age_phrase, confidence_level, coverage_key, label as _label,
+    parcel_confidence_level, parcel_coverage, precomputed_summary,
     province_of_district,
     verdict_keys,
 )
@@ -493,13 +494,16 @@ def compute_ndvi_anomaly(
     end: date,
     scale: int = 10,
     cropland_only: bool = True,
+    latest_clear_window_days: int = LATEST_CLEAR_WINDOW_DAYS,
+    latest_clear_before_start: bool = False,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
     Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean,
     rain_pct_mean, n_images, clear_info). clear_info describes the
     latest-clear composite (step 2): per-pixel most recent clear
-    Sentinel-2 observation over the trailing LATEST_CLEAR_WINDOW_DAYS,
-    used only to fill pixels the seasonal median could not see
+    Sentinel-2 observation over the trailing latest_clear_window_days
+    (20 area / 30 parcel; parcel mode may look before the selected
+    start), used only to fill pixels the seasonal median could not see
     (persistent cloud). No spatial interpolation: every filled value
     is a real observation, and its age is reported.
     NDMI (vegetation water content) is computed alongside NDVI for multi-indicator evidence.
@@ -584,8 +588,12 @@ def compute_ndvi_anomaly(
     # seasonal result stands and clear_info reports the error.
     clear_info = None
     try:
-        _win_start = end - timedelta(days=LATEST_CLEAR_WINDOW_DAYS - 1)
-        _recent = current_ic.filterDate(
+        _win_start = end - timedelta(days=latest_clear_window_days - 1)
+        # Parcel mode looks back the full window from the end date,
+        # even before the selected start (stronger time fill); area
+        # mode stays inside the selected dates, unchanged.
+        _recent_src = s2_both if latest_clear_before_start else current_ic
+        _recent = _recent_src.filterDate(
             str(_win_start), str(end + timedelta(days=1)))
 
         def _prep(img):
@@ -626,7 +634,7 @@ def compute_ndvi_anomaly(
         # Stats succeeded, so the mosaic graph is valid: now fill.
         z_score = z_score.unmask(_z_latest)
         clear_info = {
-            "window_days": LATEST_CLEAR_WINDOW_DAYS,
+            "window_days": latest_clear_window_days,
             "median_age_days": _age_d.get("age_days_median"),
             "oldest_age_days": _age_d.get("age_days_max"),
             "coverage_pct": (round(100.0 * _seen / _crop, 1)
@@ -1309,11 +1317,18 @@ def find_field_at(features: list[dict], lon: float, lat: float) -> dict | None:
     return best
 
 
-def parcel_confidence(clear_pixels: int | None) -> str:
-    if not clear_pixels or clear_pixels < 10:
-        return "⚠️ Too small / too cloudy for a firm verdict — indicative only"
-    if clear_pixels < 30:
-        return "🟡 Low confidence (few clear 10 m pixels; mixed edge pixels matter)"
+def parcel_confidence(clear_pixels: int | None,
+                      median_age_days: float | None = None,
+                      coverage_pct: float | None = None) -> str:
+    """Parcel confidence wording; level logic in agriscan_ui so the
+    age/coverage downgrades are unit-tested without Earth Engine."""
+    level = parcel_confidence_level(clear_pixels, median_age_days,
+                                    coverage_pct)
+    if level == "indicative":
+        return "⚠️ Too small / too cloudy / too old for a firm verdict — indicative only"
+    if level == "low":
+        return ("🟡 Low confidence (few clear 10 m pixels, patchy "
+                "coverage, or an ageing last-clear view)")
     return "🟢 Moderate confidence (still 10 m pixels; check edges/intercropping)"
 
 
@@ -1322,7 +1337,7 @@ def _parcel_z_key(geom: ee.Geometry, start: date, end: date) -> str:
         geom_key = json.dumps(geom.getInfo(), sort_keys=True)
     except Exception:
         geom_key = str(geom)
-    return f"parcel_z|{hash(geom_key)}|{start}|{end}"
+    return f"parcel_z30|{hash(geom_key)}|{start}|{end}"
 
 
 def get_parcel_z_image(geom: ee.Geometry, start: date, end: date):
@@ -1330,27 +1345,32 @@ def get_parcel_z_image(geom: ee.Geometry, start: date, end: date):
 
     Cached per geometry+dates in session state (EE image objects are
     not picklable, so no cache_data). Returns (z_image, clear_info);
-    z_image is None when no clear scenes fall in the window. Only SCL
-    cloud/shadow/snow pixels stay empty -- those are genuinely unseen,
-    and compute_parcel_stats reports the coverage instead of filling
-    them with invented values.
+    z_image is None when no clear scenes fall in the window. Stronger
+    time fill (Nshuti, 23 Dec 2026): each pixel uses its most recent
+    clear view from up to 30 days before the end date, including
+    before the selected start. Only pixels with no clear view in
+    those 30 days (persistent cloud/shadow) stay empty -- genuinely
+    unseen, reported via coverage/age, never invented.
     """
     key = _parcel_z_key(geom, start, end)
     hit = st.session_state.get(key)
     if hit is not None:
         return hit
     z_img, _km2, _base, _ndmi, _rain, _n, clear_info = compute_ndvi_anomaly(
-        geom, start, end, scale=10, cropland_only=False)
+        geom, start, end, scale=10, cropland_only=False,
+        latest_clear_window_days=PARCEL_LATEST_CLEAR_WINDOW_DAYS,
+        latest_clear_before_start=True)
     result = (z_img, clear_info)
     # Keep at most a few parcel images per session.
     for old in [k for k in list(st.session_state.keys())
-                if str(k).startswith("parcel_z|")][:8]:
+                if str(k).startswith("parcel_z")][:8]:
         st.session_state.pop(old, None)
     st.session_state[key] = result
     return result
 
 
-def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
+def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry,
+                         clear_info: dict | None = None) -> dict:
     """Parcel-level stress stats at native 10 m scale.
 
     Returns area_ha, clear_pixels, total_pixels_est, coverage_pct,
@@ -1389,7 +1409,10 @@ def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
         "median_z": stats.get("z_score_median"),
         "mean_z": stats.get("z_score_mean"),
         "pct_stressed": round(float(stressed_mean) * 100, 1) if stressed_mean is not None else None,
-        "confidence": parcel_confidence(clear),
+        "confidence": parcel_confidence(
+            clear,
+            (clear_info or {}).get("median_age_days"),
+            cov["coverage_pct"]),
     }
 
 
@@ -1416,6 +1439,17 @@ def _show_parcel_stats(title: str, stats: dict) -> None:
         st.success(_t("verdict_normal") + " " + _t("action_normal"))
     if stats.get("coverage_pct") is not None:
         st.caption(f"{_t('parcel_coverage')}: {stats['coverage_pct']}%")
+    _ci = stats.get("clear_info") if isinstance(
+        stats.get("clear_info"), dict) else {}
+    _age = age_phrase(_lang(), _ci.get("median_age_days"))
+    if _age:
+        st.caption(f"{_t('parcel_last_clear')}: {_age}")
+    if _ci.get("oldest_age_days") is not None:
+        st.caption(
+            f"{_t('parcel_oldest_clear')}: "
+            f"{int(round(_ci['oldest_age_days']))} {_t('days_ago')} "
+            f"({_ci.get('window_days', PARCEL_LATEST_CLEAR_WINDOW_DAYS)}"
+            "-day lookback; older pixels lower confidence)")
     st.caption(_t(coverage_key(stats["clear_pixels"])))
     with st.expander(_t("technical"), expanded=False):
         t1, t2 = st.columns(2)
@@ -2667,7 +2701,8 @@ def main() -> None:
                 _pz, _pclear = get_parcel_z_image(
                     field_geom, start_date, end_date)
                 _parcel_stats = compute_parcel_stats(
-                    _pz if _pz is not None else ndvi_anomaly, field_geom)
+                    _pz if _pz is not None else ndvi_anomaly, field_geom,
+                    clear_info=_pclear)
                 _parcel_stats["clear_info"] = _pclear
                 _props = selected_field.get("properties", {})
                 _parcel_stats["upi"] = _props.get("upi")
@@ -2779,7 +2814,7 @@ def main() -> None:
                             farm_geom, start_date, end_date)
                         stats = compute_parcel_stats(
                             _pz if _pz is not None else ndvi_anomaly,
-                            farm_geom)
+                            farm_geom, clear_info=_pclear)
                         stats["clear_info"] = _pclear
                         st.session_state["last_parcel_stats"] = stats
                         plot_z_val = stats["median_z"]

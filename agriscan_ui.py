@@ -72,6 +72,8 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_stressed": "Ibyagaragaye mu kaga",
         "parcel_coverage": "Igice cyagaragaye neza",
         "parcel_not_enough": "⚠️ Igice cyagaragaye neza ni gito cyane — nta gisubizo gihamye kuri uyu murima muri iki gihe.",
+        "parcel_last_clear": "Iheruka kubona neza (hagati)",
+        "parcel_oldest_clear": "Iya kera kurusha izindi yakoreshejwe",
         "coverage_most": "Umurima wose wagaragaye neza.",
         "coverage_part": "Ibicu byahishe igice cy'umurima — ibisubizo ni iby'igice cyagaragaye.",
         "coverage_much": "Ibicu byahishe umurima cyane — ibisubizo ni ibyo kwitondera.",
@@ -174,6 +176,8 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_stressed": "Share stressed",
         "parcel_coverage": "Share of parcel seen clearly",
         "parcel_not_enough": "⚠️ Less than half of this parcel was seen clearly — no firm verdict for this parcel in this window.",
+        "parcel_last_clear": "Last clear view (median)",
+        "parcel_oldest_clear": "Oldest clear view used",
         "coverage_most": "Most of the field was seen clearly.",
         "coverage_part": "Clouds hid part of the field — result covers the part seen.",
         "coverage_much": "Clouds hid much of the field — treat the result with caution.",
@@ -220,8 +224,16 @@ HIGH_ALERT_PCT = 15.0
 MODERATE_ALERT_PCT = 5.0
 
 # Latest-clear compositing window (days) and staleness thresholds.
+# Area summaries keep the 20-day trailing window inside the selected
+# dates. A selected/drawn parcel gets a stronger time fill (Nshuti,
+# 23 Dec 2026): look back up to 30 days from the end date -- including
+# before the selected start -- for the most recent clear view of each
+# pixel. Every filled pixel is a real observation; pixels with no
+# clear view in 30 days stay empty, and age lowers confidence below.
 LATEST_CLEAR_WINDOW_DAYS = 20
+PARCEL_LATEST_CLEAR_WINDOW_DAYS = 30
 STALE_MEDIAN_AGE_DAYS = 12
+VERY_STALE_MEDIAN_AGE_DAYS = 20
 LOW_CLEAR_COVERAGE_PCT = 50.0
 
 
@@ -305,6 +317,31 @@ def parcel_coverage(clear_pixels: int | None,
     pct = round(min(100.0, 100.0 * clear_pixels / total), 1)
     return {"total_pixels_est": total, "coverage_pct": pct,
             "enough_clear": pct >= PARCEL_MIN_CLEAR_COVERAGE_PCT}
+
+
+def parcel_confidence_level(clear_pixels: int | None,
+                            median_age_days: float | None = None,
+                            coverage_pct: float | None = None) -> str:
+    """Parcel confidence: 'moderate' | 'low' | 'indicative'.
+
+    Base from clear-pixel count (10 m pixels; edge mixing matters on
+    small parcels). Confidence falls as the time fill ages: median
+    last-clear age over STALE_MEDIAN_AGE_DAYS drops one level, over
+    VERY_STALE_MEDIAN_AGE_DAYS drops another. Coverage below half the
+    parcel is indicative only, matching the no-firm-verdict rule.
+    Unknown age/coverage changes nothing.
+    """
+    if not clear_pixels or clear_pixels < 10:
+        return "indicative"
+    level = 2 if clear_pixels >= 30 else 1  # 2 moderate, 1 low, 0 indicative
+    if median_age_days is not None:
+        if median_age_days > VERY_STALE_MEDIAN_AGE_DAYS:
+            level -= 2
+        elif median_age_days > STALE_MEDIAN_AGE_DAYS:
+            level -= 1
+    if coverage_pct is not None and coverage_pct < PARCEL_MIN_CLEAR_COVERAGE_PCT:
+        level = 0
+    return {2: "moderate", 1: "low", 0: "indicative"}[max(0, level)]
 
 
 def coverage_key(clear_pixels: int | None) -> str:

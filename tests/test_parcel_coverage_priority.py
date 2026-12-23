@@ -70,3 +70,43 @@ class PriorityDistrictTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParcelTimeFillTests(unittest.TestCase):
+    """Stronger parcel time fill (Nshuti, 23 Dec 2026): 30-day
+    lookback, age shown, confidence falls as the fill ages."""
+
+    def test_parcel_window_is_30_area_stays_20(self):
+        from agriscan_ui import (LATEST_CLEAR_WINDOW_DAYS,
+                                 PARCEL_LATEST_CLEAR_WINDOW_DAYS)
+        self.assertEqual(PARCEL_LATEST_CLEAR_WINDOW_DAYS, 30)
+        self.assertEqual(LATEST_CLEAR_WINDOW_DAYS, 20)
+
+    def test_confidence_falls_with_age(self):
+        from agriscan_ui import parcel_confidence_level as lvl
+        self.assertEqual(lvl(100, median_age_days=3, coverage_pct=95),
+                         "moderate")
+        self.assertEqual(lvl(100, median_age_days=15, coverage_pct=95),
+                         "low")
+        self.assertEqual(lvl(100, median_age_days=25, coverage_pct=95),
+                         "indicative")
+        # Few pixels start low; ageing drops them to indicative.
+        self.assertEqual(lvl(20, median_age_days=3, coverage_pct=90),
+                         "low")
+        self.assertEqual(lvl(20, median_age_days=15, coverage_pct=90),
+                         "indicative")
+
+    def test_confidence_coverage_and_unknowns(self):
+        from agriscan_ui import parcel_confidence_level as lvl
+        self.assertEqual(lvl(100, median_age_days=2, coverage_pct=40),
+                         "indicative")
+        self.assertEqual(lvl(5), "indicative")
+        self.assertEqual(lvl(None), "indicative")
+        # Unknown age/coverage changes nothing (back-compat).
+        self.assertEqual(lvl(100), "moderate")
+        self.assertEqual(lvl(20), "low")
+
+    def test_age_labels_both_languages(self):
+        for key in ("parcel_last_clear", "parcel_oldest_clear"):
+            self.assertIn(key, LABELS["rw"])
+            self.assertIn(key, LABELS["en"])
