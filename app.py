@@ -1,3 +1,4 @@
+import html
 import os
 import json
 import logging
@@ -11,9 +12,69 @@ import ee
 import folium
 import pandas as pd
 import streamlit as st
+from branca.element import MacroElement, Template
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 from supabase import create_client, Client
+
+from agriscan_ui import (
+    LATEST_CLEAR_WINDOW_DAYS, PROVINCES, age_phrase, confidence_level,
+    coverage_key, label as _label, precomputed_summary,
+    province_of_district,
+    verdict_keys,
+)
+
+
+def _lang() -> str:
+    return st.session_state.get("ui_lang", "rw")
+
+
+def _t(key: str) -> str:
+    return _label(_lang(), key)
+
+
+# Free basemaps only — explicit tile URLs, no API key required.
+# Some basemap providers watermark browser tiles with
+# "API KEY REQUIRED" (verified live 23 Dec 2026); OSM/Esri only.
+_OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+_OSM_ATTR = ('&copy; <a href="https://www.openstreetmap.org/copyright">'
+             'OpenStreetMap</a> contributors')
+_ESRI_IMAGERY_TILES = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/"
+    "World_Imagery/MapServer/tile/{z}/{y}/{x}")
+_ESRI_ATTR = ("Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar "
+              "Geographics, and the GIS User Community")
+
+
+# Clean, calm theme: our own card/chip markup only (no deep styling of
+# Streamlit internals, whose class names change between versions).
+_THEME_CSS = """
+<style>
+.ag-header {background: linear-gradient(135deg, #0e4d29, #1b7a43);
+  color: #ffffff; border-radius: 16px; padding: 18px 20px 14px 20px;
+  margin-bottom: 10px;}
+.ag-header h1 {margin: 0; font-size: 1.5rem;}
+.ag-header p {margin: 4px 0 0 0; opacity: 0.93; font-size: 0.95rem;}
+.ag-crumb {display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  margin: 6px 0 10px 0; font-size: 0.92rem;}
+.ag-crumb b {background: #e6f4ea; color: #0e4d29; border-radius: 999px;
+  padding: 4px 11px; font-weight: 600;}
+.ag-crumb span {color: #5c6b60;}
+.ag-verdict {border-left: 8px solid #1e8449; background: #f2f8f3;
+  border: 1px solid #dce5dd; border-left-width: 8px;
+  border-radius: 16px; padding: 16px 18px; margin: 8px 0 14px 0;
+  box-shadow: 0 1px 3px rgba(20,40,25,.06);}
+.ag-verdict h3 {margin: 0 0 4px 0; font-size: 1.25rem;}
+.ag-verdict p {margin: 2px 0; font-size: 1.05rem;}
+.ag-chip {display: inline-block; background: #ffffff;
+  border: 1px solid #dce5dd; color: #14532d;
+  border-radius: 999px; padding: 3px 11px; margin: 8px 6px 0 0;
+  font-size: 0.85rem;}
+.ag-steps {display: flex; gap: 4px; margin: 6px 0 14px 0;}
+.ag-steps i {flex: 1; height: 6px; border-radius: 3px; background: #dce5dd;}
+.ag-steps i.on {background: #1b7a43;}
+</style>
+"""
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -22,7 +83,7 @@ st.set_page_config(
     page_title="Agri-Scan Rwanda",
     page_icon="🌾",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 logging.basicConfig(level=logging.WARNING)
@@ -50,9 +111,16 @@ EE_PROJECT   = _secret("EE_PROJECT")
 # reuses place names: name-only keys silently overwrote duplicate cells
 # (e.g. Gashora showed 2 of its 5 cells). Do not hand-edit these lists.
 _BOUNDARY_INDEX_PATH = os.path.join(os.path.dirname(__file__), "boundary_index.json")
+
+
+@lru_cache(maxsize=1)
+def _load_boundary_index() -> dict:
+    with open(_BOUNDARY_INDEX_PATH) as f:
+        return json.load(f)
+
+
 try:
-    with open(_BOUNDARY_INDEX_PATH) as _f:
-        _boundary_index = json.load(_f)
+    _boundary_index = _load_boundary_index()
     DISTRICT_SECTORS: dict[str, list[str]] = _boundary_index["district_sectors"]
     SECTOR_CELLS: dict[str, list[str]] = _boundary_index["sector_cells"]
 except Exception as _exc:  # fail visibly, never silently shrink dropdowns
@@ -426,7 +494,13 @@ def compute_ndvi_anomaly(
     scale: int = 10,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
-    Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean, rain_pct_mean, n_images)
+    Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean,
+    rain_pct_mean, n_images, clear_info). clear_info describes the
+    latest-clear composite (step 2): per-pixel most recent clear
+    Sentinel-2 observation over the trailing LATEST_CLEAR_WINDOW_DAYS,
+    used only to fill pixels the seasonal median could not see
+    (persistent cloud). No spatial interpolation: every filled value
+    is a real observation, and its age is reported.
     NDMI (vegetation water content) is computed alongside NDVI for multi-indicator evidence.
     n_images = number of cloud-free Sentinel-2 images used — drives confidence score.
     """
@@ -466,7 +540,7 @@ def compute_ndvi_anomaly(
     current_ic  = s2_both.filterDate(str(start), str(end + timedelta(days=1)))
     n_images    = current_ic.size().getInfo()
     if n_images == 0:
-        return None, 0.0, 0.0, 0.0, 0.0, 0
+        return None, 0.0, 0.0, 0.0, 0.0, 0, None
 
     masked_baseline = baseline_ic.map(lambda img: img.updateMask(combined_mask))
     mean_img = masked_baseline.mean()
@@ -474,7 +548,7 @@ def compute_ndvi_anomaly(
 
     # Baseline NDVI mean (for display)
     baseline_stats = mean_img.select("NDVI").reduceRegion(
-        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8,
+        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8, tileScale=4,
     )
 
     # Current NDVI and NDMI medians
@@ -491,11 +565,70 @@ def compute_ndvi_anomaly(
     ndvi_std = std_img.select("NDVI").rename("NDVI")
     z_score  = current_ndvi.subtract(mean_img.select("NDVI")).divide(ndvi_std.max(0.01)).rename("z_score").clip(roi)
 
+    # Step 2 -- latest-clear composite for cloud gaps. Mosaic sorted by
+    # time puts the most recent valid (SCL-clear, cropland) observation
+    # on top per pixel; obs_ms records when that pixel was last seen.
+    # It fills ONLY pixels masked in the seasonal median above, so
+    # headline numbers change solely where cloud hid the ground for
+    # the whole window. Failure here must not break the summary: the
+    # seasonal result stands and clear_info reports the error.
+    clear_info = None
+    try:
+        _win_start = end - timedelta(days=LATEST_CLEAR_WINDOW_DAYS - 1)
+        _recent = current_ic.filterDate(
+            str(_win_start), str(end + timedelta(days=1)))
+
+        def _prep(img):
+            obs = (ee.Image.constant(img.date().millis())
+                   .rename("obs_ms")
+                   .updateMask(img.select("NDVI").mask()))
+            return (img.select(["NDVI", "NDMI"]).addBands(obs)
+                    .updateMask(combined_mask))
+
+        # No size().getInfo() round-trip: an empty recent collection
+        # fails the batched stats below and is caught, seasonal stands.
+        _mosaic = _recent.map(_prep).sort("system:time_start").mosaic()
+        _end_ms = int(datetime(end.year, end.month, end.day,
+                               tzinfo=timezone.utc).timestamp() * 1000)
+        _age = (ee.Image.constant(_end_ms)
+                .subtract(_mosaic.select("obs_ms"))
+                .divide(86_400_000).rename("age_days"))
+        _z_latest = (_mosaic.select("NDVI")
+                     .subtract(mean_img.select("NDVI"))
+                     .divide(ndvi_std.max(0.01))
+                     .rename("z_score").clip(roi))
+        _age_stats = _age.reduceRegion(
+            reducer=(ee.Reducer.median()
+                     .combine(ee.Reducer.max(), sharedInputs=True)
+                     .combine(ee.Reducer.count(), sharedInputs=True)),
+            geometry=roi, scale=max(scale, 20), maxPixels=1e9,
+            tileScale=4)
+        _crop_count = combined_mask.reduceRegion(
+            reducer=ee.Reducer.sum(), geometry=roi,
+            scale=max(scale, 20), maxPixels=1e9, tileScale=4)
+        _batched_clear = ee.Dictionary({
+            "age": _age_stats, "crop": _crop_count.get("Map"),
+        }).getInfo() or {}
+        _age_d = _batched_clear.get("age") or {}
+        _seen = _age_d.get("age_days_count")
+        _crop = _batched_clear.get("crop")
+        # Stats succeeded, so the mosaic graph is valid: now fill.
+        z_score = z_score.unmask(_z_latest)
+        clear_info = {
+            "window_days": LATEST_CLEAR_WINDOW_DAYS,
+            "median_age_days": _age_d.get("age_days_median"),
+            "oldest_age_days": _age_d.get("age_days_max"),
+            "coverage_pct": (round(100.0 * _seen / _crop, 1)
+                             if _seen is not None and _crop else None),
+        }
+    except Exception as exc:  # seasonal summary still valid
+        clear_info = {"error": str(exc)}
+
     # NDMI anomaly — vegetation water content change vs baseline
     ndmi_baseline_mean = mean_img.select("NDMI")
     ndmi_anomaly_img   = current_ndmi.subtract(ndmi_baseline_mean).clip(roi)
     ndmi_stats = ndmi_anomaly_img.reduceRegion(  # already cropland-masked via inputs
-        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8
+        reducer=ee.Reducer.mean(), geometry=roi, scale=100, maxPixels=1e8, tileScale=4
     )
 
     # Stressed area
@@ -516,7 +649,8 @@ def compute_ndvi_anomaly(
     ndmi_mean = float(batched.get("ndmi") or 0.0)
     stress_km2 = round(float(batched.get("stress") or 0.0), 1)
 
-    return z_score, stress_km2, baseline_mean, ndmi_mean, 0.0, n_images
+    return (z_score, stress_km2, baseline_mean, ndmi_mean, 0.0,
+            n_images, clear_info)
 
 @st.cache_resource(show_spinner=False)
 def _summary_cache() -> dict:
@@ -525,10 +659,18 @@ def _summary_cache() -> dict:
     return {}
 
 
+def peek_anomaly_summary(district, sector, cell, village_id, start_str, end_str,
+                         version="v2-latest-clear"):
+    """Cached summary or None, WITHOUT computing (map-first render)."""
+    key = (district, sector, cell, village_id, start_str, end_str, version)
+    hit = _summary_cache().get(key)
+    return hit[1] if hit and time.time() - hit[0] < 21600 else None
+
+
 def get_anomaly_summary(
     district: str, sector: str, cell: str | None, village_id: str | None,
     start_str: str, end_str: str,
-    version: str = "v1-balanced-caching",
+    version: str = "v2-latest-clear",
 ) -> dict:
     """Cached anomaly summary keyed by full location + dates + version.
 
@@ -547,15 +689,15 @@ def get_anomaly_summary(
     roi, _ = build_roi(district, sector, cell, village_id)
     start, end = date.fromisoformat(start_str), date.fromisoformat(end_str)
     scale = _summary_scale(sector, cell, village_id)
-    z_img, stress_km2, baseline_mean, ndmi_mean, _, n_images = (
-        compute_ndvi_anomaly(roi, start, end, scale=scale)
-    )
+    (z_img, stress_km2, baseline_mean, ndmi_mean, _, n_images,
+     clear_info) = compute_ndvi_anomaly(roi, start, end, scale=scale)
     result = {
         "z_image": z_img,
         "stress_km2": stress_km2,
         "baseline_mean": baseline_mean,
         "ndmi_mean": ndmi_mean,
         "n_images": n_images,
+        "clear_info": clear_info,
         "scale": scale,
     }
     if len(cache) > 64:  # bound memory: drop oldest entries
@@ -1200,13 +1342,32 @@ def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
 
 
 def _show_parcel_stats(title: str, stats: dict) -> None:
+    """Farmer/cooperative-facing parcel card: area + stressed share +
+    plain action only. Pixel counts and Z-scores are technical detail
+    and live in the collapsed expander (Nshuti, 22 Dec 2026)."""
     st.markdown(f"### {title}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Area", f"{stats['area_ha']} ha" if stats["area_ha"] is not None else "N/A")
-    c2.metric("Clear pixels (10 m)", stats["clear_pixels"] if stats["clear_pixels"] is not None else "N/A")
-    c3.metric("Median Z-score", f"{round(stats['median_z'], 2)} σ" if stats["median_z"] is not None else "N/A")
-    c4.metric("Pixels stressed", f"{stats['pct_stressed']}%" if stats["pct_stressed"] is not None else "N/A")
-    st.caption(stats["confidence"])
+    c1, c2 = st.columns(2)
+    c1.metric(_t("parcel_area"),
+              f"{stats['area_ha']} ha" if stats["area_ha"] is not None else "N/A")
+    c2.metric(_t("parcel_stressed"),
+              f"{stats['pct_stressed']}%" if stats["pct_stressed"] is not None else "N/A")
+    pct = stats["pct_stressed"]
+    if pct is None:
+        st.info(_t("verdict_no_data") + " " + _t("action_no_data"))
+    elif pct > 30:
+        st.warning(_t("verdict_moderate") + " " + _t("action_high"))
+    elif pct > 10:
+        st.info(_t("verdict_moderate") + " " + _t("action_moderate"))
+    else:
+        st.success(_t("verdict_normal") + " " + _t("action_normal"))
+    st.caption(_t(coverage_key(stats["clear_pixels"])))
+    with st.expander(_t("technical"), expanded=False):
+        t1, t2 = st.columns(2)
+        t1.metric(_t("parcel_clear_pixels"),
+                  stats["clear_pixels"] if stats["clear_pixels"] is not None else "N/A")
+        t2.metric(_t("parcel_median_z"),
+                  f"{round(stats['median_z'], 2)} σ" if stats["median_z"] is not None else "N/A")
+        st.caption(stats["confidence"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1403,12 +1564,12 @@ def officer_workflow(district, sector, cell, village, village_id,
                      season_label, stress_pct, stress_km2,
                      total_cropland_km2, n_images, supabase) -> None:
     st.markdown("---")
-    st.subheader("🧭 Officer Workflow")
+    st.subheader(_t("officer_header"))
     st.caption("Lazy tools for the sector officer — nothing below computes "
                "until you open it, so the map stays fast.")
 
     # 1 ─ Weekly watchlist (button-only, cached summaries)
-    with st.expander("📋 Weekly watchlist — visit first"):
+    with st.expander(_t("watchlist")):
         if sector == "All Sectors":
             st.info("Select a sector first; the watchlist ranks its cells "
                     "(or the selected cell's villages).")
@@ -1474,7 +1635,7 @@ def officer_workflow(district, sector, cell, village, village_id,
                 st.session_state["watchlist_top"] = ranked[0]["name"]
 
     # 2 ─ Officer-confirmed crop + value at risk
-    with st.expander("🌽 Crop & value at risk (gusarura)"):
+    with st.expander(_t("crop_value")):
         parcel = st.session_state.get("last_parcel_stats") or {}
         default_area = parcel.get("area_ha") or 0.5
         area_source = ("selected/drawn parcel" if parcel.get("area_ha")
@@ -1518,7 +1679,7 @@ def officer_workflow(district, sector, cell, village, village_id,
                    + ". Planning range only — confirm in the field before advising spending.")
 
     # 3 ─ Ground-truth feedback (session + CSV; Supabase only if configured)
-    with st.expander("✅ Ground-truth feedback"):
+    with st.expander(_t("ground_truth")):
         st.caption("Record what you found on site. No personal data. "
                    "Stored in this session and downloadable as CSV"
                    + ("; also inserted into the configured Supabase table."
@@ -1562,7 +1723,7 @@ def officer_workflow(district, sector, cell, village, village_id,
                                mime="text/csv")
 
     # 4 ─ SMS draft approval preview (NO sending)
-    with st.expander("📱 SMS advisory draft (preview only)"):
+    with st.expander(_t("sms_draft")):
         st.caption("Draft for officer approval. Nothing is sent from here — "
                    "Africa's Talking sending stays disabled until the rotated "
                    "key is configured. Send only to farmers who opted in; "
@@ -1608,14 +1769,344 @@ NDVI_LEGEND_HTML = """
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN APP
 # ─────────────────────────────────────────────────────────────────────────────
-def main() -> None:
-    st.title("🌾 Agri-Scan Rwanda: Crop Health & Climate Intelligence")
+def _save_location_to_url(district, sector, cell, village) -> None:
+    """Persist last place in the URL so refresh/return skips the picker."""
+    params = {"district": district}
+    if sector and sector != "All Sectors":
+        params["sector"] = sector
+    if cell:
+        params["cell"] = cell
+    if village:
+        params["village"] = village
+    upi = str(st.session_state.get("upi_input", "")).strip()
+    if upi:
+        params["upi"] = upi
+    if dict(st.query_params) != params:
+        st.query_params.clear()
+        st.query_params.update(params)
+
+
+def _auto_confirm_village() -> None:
+    """Village is the last guided input: choosing it goes straight to
+    the map/results, no extra confirm click. Callback-only, so merely
+    arriving on the picker with a previous village selected (change
+    location) never bounces the user straight back."""
+    selected = st.session_state.get("ui_village")
+    if not selected or selected == "All Villages":
+        return
+    village = st.session_state.get("_village_label_names", {}).get(
+        selected, selected)
+    st.session_state["location_confirmed"] = True
+    _save_location_to_url(
+        st.session_state.get("ui_district"),
+        st.session_state.get("ui_sector"),
+        None if st.session_state.get("ui_cell") == "All Cells"
+        else st.session_state.get("ui_cell"),
+        village)
+
+
+class _FlyToVillage(MacroElement):
+    """Leaflet flyToBounds: the user sees the map zoom in to the village.
+
+    Folium has no flyTo API (fit_bounds is an instant setView), so this
+    small MacroElement emits the Leaflet call directly. Added only on
+    the first render for a newly selected village; later reruns start
+    from the saved centre/zoom, so clicks never re-trigger the flight.
+    """
+
+    def __init__(self, bounds, max_zoom: int = 16, duration: float = 1.6):
+        super().__init__()
+        self._template = Template(
+            "{% macro script(this, kwargs) %}"
+            f"setTimeout(function() {{"
+            f"  {{{{ this._parent.get_name() }}}}.flyToBounds("
+            f"    {bounds!r},"
+            f"    {{padding: [30, 30], maxZoom: {max_zoom},"
+            f"     duration: {duration}}});"
+            f"}}, 350);"
+            "{% endmacro %}")
+
+
+
+# ── Landing map: Rwanda provinces beside the picker ──────────────────────
+# Display-only simplified district outlines (96 KB, generated by
+# scripts/build_landing_map.py); loaded once per process and cached.
+# returned_objects=[] below means touching this map never reruns the app.
+_LANDING_MAP_PATH = os.path.join(
+    os.path.dirname(__file__), "rwanda_provinces_simplified.geojson")
+_PROVINCE_COLOURS = {
+    "east": "#f4a259", "north": "#5b8e7d", "south": "#bc4b51",
+    "west": "#4a6fa5", "kigali": "#8e6cc8",
+}
+
+
+@lru_cache(maxsize=1)
+def _landing_map_geojson() -> dict:
+    try:
+        with open(_LANDING_MAP_PATH) as f:
+            return json.load(f)
+    except Exception as exc:
+        logger.warning("Landing map geometry unavailable: %s", exc)
+        return {}
+
+
+def _render_landing_map() -> None:
+    """Rwanda with provinces coloured; selected province/district lit.
+
+    Streamlit cannot overlay widgets on a Folium map cleanly, so the
+    picker sits in a column beside the map (stacked on phones) -- the
+    same read as Nshuti's sketch: pick on one side, see where you are
+    on the other, then the whole landing disappears into the results.
+    """
+    data = _landing_map_geojson()
+    if not data.get("features"):
+        return
+    selected_province = st.session_state.get("ui_province")
+    selected_district = st.session_state.get("ui_district")
+
+    def _style(feature):
+        props = feature.get("properties", {})
+        colour = _PROVINCE_COLOURS.get(props.get("province"), "#888888")
+        if props.get("district") == selected_district:
+            return {"fillColor": colour, "color": "#0e4d29", "weight": 3,
+                    "fillOpacity": 0.85}
+        if props.get("province") == selected_province:
+            return {"fillColor": colour, "color": "#ffffff", "weight": 1,
+                    "fillOpacity": 0.65}
+        return {"fillColor": colour, "color": "#ffffff", "weight": 1,
+                "fillOpacity": 0.35}
+
+    fmap = folium.Map(location=[-1.94, 29.87], zoom_start=8,
+                      tiles=_OSM_TILES, attr=_OSM_ATTR,
+                      zoom_control=False)
+    folium.GeoJson(
+        data, name="Rwanda provinces", style_function=_style,
+        tooltip=folium.GeoJsonTooltip(fields=["district"],
+                                       aliases=["Akarere (District)"]),
+    ).add_to(fmap)
+    fmap.fit_bounds([[-2.85, 28.85], [-1.05, 30.90]])
+    st_folium(fmap, use_container_width=True, height=520,
+              key="landing_map", returned_objects=[])
+    st.caption(_t("landing_map_caption"))
+
+
+# ── Applied location: picker edits never recompute until applied ─────────
+# Earth Engine summaries are the slow part. The Aho ndi picker edits a
+# pending choice; results keep showing the applied place until the user
+# presses "View this place". Landing confirm / village auto-advance /
+# returning URL all apply immediately, as before.
+def _apply_location(district, sector, cell, village, village_id,
+                    cell_villages) -> None:
+    st.session_state["_applied_location"] = (
+        district, sector, cell, village, village_id)
+    st.session_state["_applied_cell_villages"] = cell_villages
+
+
+def _sync_applied_from_picker() -> None:
+    """Apply the picker selection when confirmed via village
+    auto-advance or a returning URL (no explicit apply click)."""
+    if st.session_state.get("_applied_location"):
+        return
+    district = st.session_state.get("ui_district")
+    if district not in DISTRICT_SECTORS:
+        return
+    sector = st.session_state.get("ui_sector") or "All Sectors"
+    cell = st.session_state.get("ui_cell")
+    cell = None if cell in (None, "All Cells") else cell
+    village = village_id = None
+    cell_villages: list[dict] = []
+    if cell and sector != "All Sectors":
+        cell_villages, _err = fetch_cell_villages(district, sector, cell)
+        selected = st.session_state.get("ui_village")
+        name = st.session_state.get("_village_label_names", {}).get(
+            selected, selected)
+        match = next((v for v in cell_villages if v["name"] == name), None)
+        if match:
+            village, village_id = match["name"], match["village_id"]
+    _apply_location(district, sector, cell, village, village_id,
+                    cell_villages)
+
+
+def _location_picker(auto_confirm_village: bool = False):
+    """Guided Intara → Umudugudu picker (landing + Aho ndi tab).
+
+    Rendered once per run in exactly one place, so widget keys are
+    stable and the choice persists in session state across reruns.
+    Stop at any level: sector/cell/village all have an "all" option.
+    No account gate, no owner names — anyone can look.
+    Returns (district, sector, cell, village, village_id, cell_villages).
+    """
+    province = st.selectbox(
+        _t("province"), list(PROVINCES.keys()), key="ui_province",
+        format_func=lambda v: _t("province_" + v))
+    province_districts = [
+        d for d in PROVINCES[province] if d in DISTRICT_SECTORS]
+    # Province change: keep the district valid for the new province
+    # before the district widget is created.
+    if st.session_state.get("ui_district") not in province_districts:
+        st.session_state["ui_district"] = province_districts[0]
+    district = st.selectbox(
+        _t("district"), province_districts, key="ui_district")
+    sector_options = ["All Sectors"] + DISTRICT_SECTORS[district]
+    if st.session_state.get("ui_sector") not in sector_options:
+        st.session_state["ui_sector"] = "All Sectors"
+    sector = st.selectbox(
+        _t("sector"), sector_options, key="ui_sector",
+        format_func=lambda v: _t("all_sectors") if v == "All Sectors" else v)
+
+    # Show only cells belonging to selected sector (prevents
+    # wrong-district crashes)
+    if sector and sector != "All Sectors":
+        available_cells = SECTOR_CELLS.get(f"{district}|{sector}", [])
+    else:
+        available_cells = []
+    cell_options = ["All Cells"] + sorted(available_cells)
+    if st.session_state.get("ui_cell") not in cell_options:
+        st.session_state["ui_cell"] = "All Cells"
+    selected_cell = st.selectbox(
+        _t("cell"), cell_options, key="ui_cell",
+        format_func=lambda v: _t("all_cells") if v == "All Cells" else v)
+    cell = None if selected_cell == "All Cells" else selected_cell
+
+    # Village level: only the selected cell's villages are queried
+    # live from NISR (cached 24 h); the full 14,816-village dataset
+    # is never loaded into the app. Optional: default is whole cell.
+    village = None
+    village_id = None
+    cell_villages: list[dict] = []
+    if cell:
+        cell_villages, village_error = fetch_cell_villages(
+            district, sector, cell)
+        if village_error:
+            st.warning(village_error)
+        elif cell_villages:
+            names = [v["name"] for v in cell_villages]
+            # Disambiguate duplicate names within the cell.
+            labels = [
+                name if names.count(name) == 1
+                else f"{name} ({v['village_id']})"
+                for name, v in zip(names, cell_villages)
+            ]
+            village_options = ["All Villages"] + labels
+            st.session_state["_village_label_names"] = dict(
+                zip(labels, names))
+            pending = st.session_state.pop("_pending_village", None)
+            if pending:
+                match = next(
+                    (label for label, v in zip(labels, cell_villages)
+                     if v["name"] == pending.get("name")
+                     and (not pending.get("id")
+                          or v["village_id"] == pending["id"])), None)
+                if match:
+                    st.session_state["ui_village"] = match
+            if st.session_state.get("ui_village") not in village_options:
+                st.session_state["ui_village"] = "All Villages"
+            selected_village = st.selectbox(
+                _t("village"), village_options, key="ui_village",
+                format_func=lambda v: _t("all_villages")
+                if v == "All Villages" else v,
+                on_change=_auto_confirm_village
+                if auto_confirm_village else None,
+            )
+            if selected_village != "All Villages":
+                chosen = cell_villages[labels.index(selected_village)]
+                village = chosen["name"]
+                village_id = chosen["village_id"]
+            st.caption(
+                f"{len(cell_villages)} villages in {cell}. "
+                f"{VILLAGE_ATTRIBUTION}")
+    else:
+        st.selectbox(
+            _t("village"), ["Select a cell first"], disabled=True,
+            format_func=lambda v: _t("select_cell_first")
+        )
+
+    _depth = (2 + (sector != "All Sectors") + bool(cell)
+              + bool(village_id))
     st.markdown(
-        "Seasonal Earth Observation & Food Security Monitoring — "
-        "Sentinel-2 Z-Score · CHIRPS · SoilGrids · ESA WorldCover. "
-        "Sentinel-2 revisits about every 5 days; this is a seasonal "
-        "composite, not real-time."
-    )
+        '<div class="ag-steps">'
+        + "".join('<i class="on"></i>' if i < _depth else "<i></i>"
+                  for i in range(5))
+        + "</div>", unsafe_allow_html=True)
+    st.caption(_t("no_account"))
+
+    return district, sector, cell, village, village_id, cell_villages
+
+
+def _restore_location_from_url() -> None:
+    """Returning user: last place rides in URL query params (no account).
+
+    A refresh/bookmark/shared link carrying ?district=... goes straight
+    to results; a bare link still gets the welcome picker. Values are
+    validated against the boundary index before seeding session state.
+    """
+    if st.session_state.get("location_confirmed"):
+        return
+    params = st.query_params
+    district = params.get("district")
+    if district not in DISTRICT_SECTORS:
+        return
+    province = province_of_district(district)
+    if province:
+        st.session_state["ui_province"] = province
+    st.session_state["ui_district"] = district
+    sector = params.get("sector")
+    st.session_state["ui_sector"] = (
+        sector if sector in DISTRICT_SECTORS[district] else "All Sectors")
+    cell = params.get("cell")
+    valid_cells = SECTOR_CELLS.get(f"{district}|{sector}", []) \
+        if sector in DISTRICT_SECTORS[district] else []
+    st.session_state["ui_cell"] = cell if cell in valid_cells else "All Cells"
+    village = params.get("village")
+    if village and st.session_state["ui_cell"] != "All Cells":
+        st.session_state["ui_village"] = village
+        st.session_state["_pending_village"] = {"name": village, "id": None}
+    upi = params.get("upi")
+    if upi:
+        st.session_state["upi_input"] = upi
+    st.session_state["location_confirmed"] = True
+
+
+def main() -> None:
+    st.markdown(_THEME_CSS, unsafe_allow_html=True)
+    st.radio(
+        _label("rw", "language"), ["rw", "en"], key="ui_lang",
+        format_func=lambda v: "Ikinyarwanda" if v == "rw" else "English",
+        horizontal=True)
+    st.markdown(
+        '<div class="ag-header">'
+        f"<h1>{html.escape(_t('title'))}</h1>"
+        f"<p>{html.escape(_t('subtitle'))}</p></div>",
+        unsafe_allow_html=True)
+
+    # ── Landing: greet + choose where you are before any results ─────
+    # First open prompts for location (or UPI); the choice is kept in
+    # session state so reruns/map clicks never re-prompt. "Change
+    # location" on Ahabanza clears the flag and returns here.
+    _restore_location_from_url()
+    if not st.session_state.get("location_confirmed"):
+        # Picker column beside the Rwanda/province map (stacks on
+        # phones). No Earth Engine, parcels or computation run here:
+        # those wait until a place is confirmed, then this whole
+        # landing disappears and the results map zooms to the village.
+        col_pick, col_map = st.columns([1, 1.5], gap="large")
+        with col_pick:
+            st.subheader(_t("welcome_heading"))
+            st.markdown(_t("welcome_help"))
+            (_d, _s, _c, _v, _vid, _cv) = _location_picker(
+                auto_confirm_village=True)
+            st.markdown("#### " + _t("upi_heading"))
+            st.caption(_t("welcome_upi_help"))
+            st.text_input(_t("upi"), key="upi_input")
+            if st.button(_t("see_crops"), type="primary"):
+                _apply_location(_d, _s, _c, _v, _vid, _cv)
+                st.session_state["location_confirmed"] = True
+                _save_location_to_url(_d, _s, _c, _v)
+                st.rerun()
+        with col_map:
+            _render_landing_map()
+        return
+    _sync_applied_from_picker()
 
     if not init_earth_engine():
         st.error("⚠️ Earth Engine could not be initialised. Ensure credentials are correct.")
@@ -1623,57 +2114,29 @@ def main() -> None:
 
     supabase = get_supabase()
 
-    # Sidebar Inputs
-    st.sidebar.header("📍 Location & Search")
-    district = st.sidebar.selectbox("District", list(DISTRICT_SECTORS.keys()))
-    sector   = st.sidebar.selectbox("Sector (Umurenge)", ["All Sectors"] + DISTRICT_SECTORS[district])
-    
-    # Show only cells belonging to selected sector (prevents wrong-district crashes)
-    if sector and sector != "All Sectors":
-        available_cells = SECTOR_CELLS.get(f"{district}|{sector}", [])
-    else:
-        available_cells = []
-    cell_options = ["All Cells"] + sorted(available_cells)
-    selected_cell = st.sidebar.selectbox("Cell (Akagari)", cell_options)
-    cell = None if selected_cell == "All Cells" else selected_cell
+    # Three screens from the approved mockup. Streamlit tabs sit at the
+    # top (no true bottom nav); every tab renders each run, so widget
+    # keys/session state below are unchanged from the sidebar version.
+    tab_home, tab_place, tab_officer = st.tabs(
+        [_t("tab_home"), _t("tab_place"), _t("tab_officer")])
 
-    # Village level: only the selected cell's villages are queried live
-    # from NISR (cached 24 h); the full 14,816-village dataset is never
-    # loaded into the app. Optional: default is the whole cell.
-    village = None
-    village_id = None
-    cell_villages: list[dict] = []
-    if cell:
-        cell_villages, village_error = fetch_cell_villages(district, sector, cell)
-        if village_error:
-            st.sidebar.warning(village_error)
-        elif cell_villages:
-            names = [v["name"] for v in cell_villages]
-            # Disambiguate duplicate names within the cell by village_id.
-            labels = [
-                name if names.count(name) == 1 else f"{name} ({v['village_id']})"
-                for name, v in zip(names, cell_villages)
-            ]
-            selected_village = st.sidebar.selectbox(
-                "Village (Umudugudu)", ["All Villages"] + labels
-            )
-            if selected_village != "All Villages":
-                chosen = cell_villages[labels.index(selected_village)]
-                village = chosen["name"]
-                village_id = chosen["village_id"]
-            st.sidebar.caption(
-                f"{len(cell_villages)} villages in {cell}. {VILLAGE_ATTRIBUTION}"
-            )
-    else:
-        st.sidebar.selectbox(
-            "Village (Umudugudu)", ["Select a cell first"], disabled=True
-        )
+    with tab_place:
+        st.subheader(_t("guided_heading"))
+        st.markdown(_t("guided_help"))
+        (_pd, _ps, _pc, _pv, _pvid, _pcv) = _location_picker()
+        _applied = st.session_state.get("_applied_location")
+        if (_pd, _ps, _pc, _pv, _pvid) != _applied:
+            st.caption(_t("apply_location_help"))
+            if st.button(_t("apply_location"), type="primary"):
+                _apply_location(_pd, _ps, _pc, _pv, _pvid, _pcv)
+                _save_location_to_url(_pd, _ps, _pc, _pv)
+                st.rerun()
+    (district, sector, cell, village, village_id) = \
+        st.session_state["_applied_location"]
+    cell_villages = st.session_state.get("_applied_cell_villages", [])
 
-    st.sidebar.markdown("---")
-    upi_input = st.sidebar.text_input("🆔 UPI (Parcel ID)", placeholder="e.g., 3/03/04/01/123")
-
-    st.sidebar.markdown("---")
-    st.sidebar.header("📅 Date Range")
+    # ── Sidebar, shrunk: dates, layers, export only ───────────────────
+    st.sidebar.header(_t("dates_header"))
     default_end   = date.today() - timedelta(days=1)
     # Default to most recent completed wet season (Oct–May)
     # so Eastern Province districts show meaningful crop stress data
@@ -1685,535 +2148,696 @@ def main() -> None:
         # Jun-Sep dry season: show previous wet season
         default_start = date(default_end.year - 1, 10, 1)
         default_end   = date(default_end.year, 5, 31)
-    start_date = st.sidebar.date_input("Start", default_start)
-    end_date   = st.sidebar.date_input("End",   default_end)
+    start_date = st.sidebar.date_input(_t("start"), default_start)
+    end_date   = st.sidebar.date_input(_t("end"),   default_end)
 
     if start_date >= end_date:
         st.sidebar.error("Start date must be before end date.")
         st.stop()
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🛰️ Map Layers")
-    show_ndvi = st.sidebar.checkbox("Crop Vigor Z-Score Anomaly (Sentinel-2)", value=True)
-    show_rain = st.sidebar.checkbox("Rainfall Anomaly % (CHIRPS)",    value=False)
-    show_soc  = st.sidebar.checkbox("Soil Organic Carbon (SoilGrids)", value=False)
-    show_parcels = st.sidebar.checkbox("Parcel boundaries (LAIS cadastral parcels)", value=False)
+    st.sidebar.header(_t("layers_header"))
+    show_ndvi = st.sidebar.checkbox(_t("layer_ndvi"), value=True)
+    show_rain = st.sidebar.checkbox(_t("layer_rain"),    value=False)
+    show_soc  = st.sidebar.checkbox(_t("layer_soc"), value=False)
+    # Parcels on by default at cell/village level (mockup step 3): when
+    # the selected cell changes, switch them on; the user can still
+    # untick. At district/sector level they stay off (too many to draw).
+    _parcel_default_key = f"{district}|{sector}|{cell or ''}"
+    if cell and st.session_state.get("parcels_default_for") != _parcel_default_key:
+        st.session_state["parcels_default_for"] = _parcel_default_key
+        st.session_state["show_parcels"] = True
+    show_parcels = st.sidebar.checkbox(
+        _t("layer_parcels"), value=bool(cell), key="show_parcels")
     if show_parcels:
         st.sidebar.caption(
             LAIS_ATTRIBUTION + " If LAIS is unreachable, predicted FTW "
             "fields are shown as a labelled backup where cached "
             "(Gashora pilot).")
 
-    try:
-        roi, is_sector_mode = build_roi(district, sector, cell, village_id)
-    except ValueError as exc:
-        st.error(str(exc))
-        st.stop()
-    location_label = village or (cell if (cell and cell != 'All Cells') else (sector if is_sector_mode else district))
-    wet            = _is_wet_season(start_date, end_date)
-    season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
-
-    _t0 = time.perf_counter()
-    with st.spinner("Computing geospatial indicators..."):
-        # Cached summary: identical location+dates reuse baseline/stats
-        # instead of recomputing on every rerun (map clicks included).
-        summary = get_anomaly_summary(
-            district, sector, cell, village_id,
-            str(start_date), str(end_date))
-        ndvi_anomaly = summary["z_image"]
-        stress_km2 = summary["stress_km2"]
-        baseline_mean = summary["baseline_mean"]
-        ndmi_mean = summary["ndmi_mean"]
-        n_images = summary["n_images"]
-        summary_scale = summary["scale"]
-        total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
-        stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
-        # Optional layers are lazy: EE graphs built only when toggled.
-        rain_anomaly = compute_rain_anomaly(roi, start_date, end_date) if show_rain else None
-        soc_layer = get_soc_layer(roi) if show_soc else None
-        # Rain stats feed the evidence panel, so they are always shown --
-        # but cached per location+dates. SOC is computed only when its
-        # layer is on; otherwise CSV honestly says "not computed".
-        rain_pct, rain_label = get_rain_stats(
-            district, sector, cell, village_id,
-            str(start_date), str(end_date))
-        if show_soc:
-            soc_val, soc_label = get_soc_stats(district, sector, cell, village_id)
-        else:
-            soc_val, soc_label = None, "— enable SOC layer"
-    _elapsed = time.perf_counter() - _t0
-    st.caption(
-        f"Summary areas at {summary_scale} m scale (district 30 m / "
-        f"sector 20 m / cell & village 10 m; stressed and total use the "
-        f"same scale). Indicators ready in {_elapsed:.1f}s "
-        f"({'cached' if _elapsed < 2 else 'computed'}; first load for a "
-        f"new area/date range is slower)."
-    )
-
-    if ndvi_anomaly is None or n_images == 0:
-        st.warning(
-            "No Sentinel-2 scenes in the selected date range for this area "
-            "(scene cloud cover < 30%). Widen the date range; no stress "
-            "statistics are shown for an empty window."
-        )
-
-    # UPI / Parcel Lookup: LAIS geometry by UPI in the selected district
-    map_center = [-1.9403, 29.8739]
-    zoom_level = 11
-    upi_feature = None
-    upi = upi_input.strip()
-    if upi:
-        upi_feature, upi_error = fetch_lais_by_upi(district, upi)
-        if upi_error:
-            st.sidebar.warning(upi_error)
-        elif upi_feature:
-            _ub = _feature_bbox(upi_feature)
-            if _ub:
-                map_center = [(_ub[1] + _ub[3]) / 2, (_ub[0] + _ub[2]) / 2]
-                zoom_level = 18
-            st.session_state["selected_field"] = upi_feature
-            _p = upi_feature.get("properties", {})
-            st.sidebar.success(
-                f"🎯 UPI {upi} — {_p.get('village') or ''} "
-                f"({_p.get('cell') or ''}, {_p.get('sector') or ''})")
-            st.sidebar.caption(LAIS_ATTRIBUTION)
-
-    # ROI geometry/centroid fetched once per location, reused for the
-    # boundary layer, LAIS bbox and GeoJSON export (was 3 getInfo calls
-    # on every rerun).
-    _roi_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}"
-    if st.session_state.get("roi_geojson_key") != _roi_key:
+    with tab_home:
+        if st.button(_t("change_location")):
+            st.session_state["location_confirmed"] = False
+            st.session_state.pop("_applied_location", None)
+            st.session_state.pop("_applied_cell_villages", None)
+            st.query_params.clear()
+            st.rerun()
+        # Instant precomputed summary (fast path): fresh weekly rows
+        # aggregated for this cell/sector/district render immediately,
+        # clearly labelled with computed date/window/source, while the
+        # live Earth Engine calculation runs AFTER the map renders and
+        # then replaces this card. Village: village row if precomputed,
+        # else parent-cell row clearly labelled cell-level.
+        _fast_slot = st.empty()
+        _fast = precomputed_summary(
+            (_load_precomputed_watchlists().get("entries") or {}),
+            district, sector, cell, village_id, village_name=village,
+            max_age_days=PRECOMPUTED_MAX_AGE_DAYS)
+        if _fast:
+            _scope = _fast.get("scope")
+            _fast_label = (f"{cell} cell (parent of {village})"
+                           if _scope == "cell_parent"
+                           else village or cell or (
+                               sector if sector != "All Sectors" else district))
+            _fast_slot.markdown(
+                '<div class="ag-verdict">'
+                f"<h3>⚡ {html.escape(str(_fast_label))} — "
+                f"{_fast['stress_pct']}% {_t('stressed_share')}</h3>"
+                f"<p>{_fast['stress_km2']} / {_fast['total_km2']} km² · "
+                f"{_fast['n_images']} {_t('images')} · "
+                f"{html.escape(_fast['coverage'])}</p>"
+                f"<p>Precomputed {_fast['computed_at']} · window "
+                f"{_fast['window_start']} → {_fast['window_end']} · "
+                "source: weekly precompute (Sentinel-2 NDVI z-score). "
+                "Live village calculation loading below will replace this.</p>"
+                "</div>", unsafe_allow_html=True)
         try:
-            st.session_state["roi_geojson"] = roi.getInfo()
-            _c = roi.centroid(maxError=1).coordinates().getInfo()
-            st.session_state["roi_center"] = [_c[1], _c[0]]
-        except Exception:
-            st.session_state["roi_geojson"] = None
-            st.session_state["roi_center"] = None
-        st.session_state["roi_geojson_key"] = _roi_key
-    roi_geojson = st.session_state.get("roi_geojson")
-    if upi_feature is None and st.session_state.get("roi_center"):
-        map_center = st.session_state["roi_center"]
-        zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
+            roi, is_sector_mode = build_roi(district, sector, cell, village_id)
+        except ValueError as exc:
+            st.error(str(exc))
+            st.stop()
+        location_label = village or (cell if (cell and cell != 'All Cells') else (sector if is_sector_mode else district))
+        wet            = _is_wet_season(start_date, end_date)
+        season_label   = "🌧️ Wet Season" if wet else "☀️ Dry Season"
+        season_display = _t("wet_season") if wet else _t("dry_season")
 
-    # KPI Row
-    if stress_pct > HIGH_ALERT_PCT:
-        alert_label, alert_color = "🔴 High Alert", "inverse"
-    elif stress_pct > MODERATE_ALERT_PCT:
-        alert_label, alert_color = "🟡 Moderate", "off"
-    else:
-        alert_label, alert_color = "🟢 Normal", "normal"
+        # UPI / Parcel Lookup: LAIS geometry by UPI in the selected district
+        map_center = [-1.9403, 29.8739]
+        zoom_level = 11
+        upi_feature = None
+        upi = str(st.session_state.get("upi_input", "")).strip()
+        if upi:
+            upi_feature, upi_error = fetch_lais_by_upi(district, upi)
+            if upi_error:
+                st.warning(upi_error)
+            elif upi_feature:
+                _ub = _feature_bbox(upi_feature)
+                if _ub:
+                    map_center = [(_ub[1] + _ub[3]) / 2, (_ub[0] + _ub[2]) / 2]
+                    zoom_level = 18
+                st.session_state["selected_field"] = upi_feature
+                _p = upi_feature.get("properties", {})
+                st.success(
+                    f"🎯 UPI {upi} — {_p.get('village') or ''} "
+                    f"({_p.get('cell') or ''}, {_p.get('sector') or ''})")
+                st.caption(LAIS_ATTRIBUTION)
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Selected Area", location_label)
-    k2.metric("Season", season_label)
-    k3.metric("Cropland Stress", f"{stress_km2} km²  ({stress_pct}%)", delta=alert_label, delta_color=alert_color)
-    k4.metric("Total Cropland Area", f"{total_cropland_km2} km²", delta=f"Baseline NDVI {round(baseline_mean, 3)}" if baseline_mean else "—")
+        # ROI geometry/centroid fetched once per location, reused for the
+        # boundary layer, LAIS bbox and GeoJSON export (was 3 getInfo calls
+        # on every rerun).
+        _roi_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}"
+        if st.session_state.get("roi_geojson_key") != _roi_key:
+            try:
+                st.session_state["roi_geojson"] = roi.getInfo()
+                _c = roi.centroid(maxError=1).coordinates().getInfo()
+                st.session_state["roi_center"] = [_c[1], _c[0]]
+            except Exception:
+                st.session_state["roi_geojson"] = None
+                st.session_state["roi_center"] = None
+            st.session_state["roi_geojson_key"] = _roi_key
+        roi_geojson = st.session_state.get("roi_geojson")
+        if upi_feature is None and st.session_state.get("roi_center"):
+            map_center = st.session_state["roi_center"]
+            zoom_level = 15 if village_id else (14 if is_sector_mode else 11)
 
-    # Confidence score based on number of cloud-free images
-    if n_images >= 8:
-        confidence_label = "🟢 High ({} images)".format(n_images)
-        confidence_color = "normal"
-    elif n_images >= 3:
-        confidence_label = "🟡 Medium ({} images)".format(n_images)
-        confidence_color = "off"
-    elif n_images > 0:
-        confidence_label = "🔴 Low ({} images)".format(n_images)
-        confidence_color = "inverse"
-    else:
-        confidence_label = "⚠️ No data"
-        confidence_color = "inverse"
+        # Breadcrumb Intara › Akarere › Umurenge › Akagari › Umudugudu
+        _crumbs = [_t("province_" + (province_of_district(district) or st.session_state.get("ui_province", "east"))), district]
+        if sector != "All Sectors":
+            _crumbs.append(sector)
+        if cell:
+            _crumbs.append(cell)
+        if village:
+            _crumbs.append(village)
+        st.markdown(
+            '<div class="ag-crumb">'
+            + '<span>›</span>'.join(
+                f"<b>{html.escape(str(c))}</b>" for c in _crumbs)
+            + "</div>", unsafe_allow_html=True)
 
-    # NDMI interpretation
-    if ndmi_mean < -0.15:
-        ndmi_label = "🔴 Severe water stress"
-    elif ndmi_mean < -0.05:
-        ndmi_label = "🟡 Mild water stress"
-    elif ndmi_mean > 0.05:
-        ndmi_label = "🔵 Good water content"
-    else:
-        ndmi_label = "🟢 Normal water content"
+        _verdict_slot = st.empty()
+        _peek = peek_anomaly_summary(district, sector, cell, village_id,
+                                     str(start_date), str(end_date))
+        ndvi_anomaly = _peek["z_image"] if _peek else None
+        rain_anomaly = soc_layer = None
+        _map_had_ndvi = ndvi_anomaly is not None
+        st.subheader(_t("map_heading"))
+        st.markdown(_t("map_help"))
 
-    kn1, kn2 = st.columns(2)
-    kn1.metric("Data Confidence", confidence_label,
-               delta="Sentinel-2 scenes in window (scene cloud <30%, SCL pixel masking)",
-               delta_color=confidence_color)
-    kn2.metric("Vegetation Water (NDMI)", f"{round(ndmi_mean, 3):+.3f}",
-               delta=ndmi_label,
-               delta_color="inverse" if ndmi_mean < -0.05 else "normal")
-
-    if show_rain or show_soc:
-        kr1, kr2 = st.columns(2)
-        if show_rain:
-            kr1.metric("Rainfall Anomaly", f"{rain_pct}%" if rain_pct is not None else "N/A", delta=rain_label,
-                       delta_color="inverse" if (rain_pct is not None and rain_pct < -20) else ("off" if (rain_pct is not None and rain_pct < -10) else "normal"))
-        if show_soc:
-            kr2.metric("Soil Organic Carbon", f"{soc_val} g/kg" if soc_val is not None else "N/A", delta=soc_label,
-                       delta_color="inverse" if (soc_val is not None and soc_val < 20) else ("off" if (soc_val is not None and soc_val < 40) else "normal"))
-
-    st.markdown("---")
-
-    # Map Creation — preserve the user's centre/zoom across reruns.
-    # streamlit-folium returns the live centre/zoom; without feeding them
-    # back, every click reruns the script and the map snaps back to the
-    # default zoom. Reset only when the selected location (or UPI) changes.
-    location_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}|{upi}"
-    if st.session_state.get("map_location_key") != location_key:
-        st.session_state["map_location_key"] = location_key
-        st.session_state.pop("map_center", None)
-        st.session_state.pop("map_zoom", None)
-    saved_center = st.session_state.get("map_center") or map_center
-    saved_zoom = st.session_state.get("map_zoom") or zoom_level
-    fmap = folium.Map(location=saved_center, zoom_start=saved_zoom, tiles="OpenStreetMap")
-    folium.TileLayer(
-        tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-        attr="Google",
-        name="Google Satellite Hybrid",
-    ).add_to(fmap)
-
-    try:
-        folium.GeoJson(
-            roi_geojson,
-            name=f"{location_label} Boundary",
-            style_function=lambda _: {
-                "fillColor":   "#ffd700" if is_sector_mode else "#2c7bb6",
-                "color":       "#ff8c00" if is_sector_mode else "#1d4ed8",
-                "weight":      3,
-                "fillOpacity": 0.15,
-            },
-            tooltip=f"{'Village' if village_id else ('Cell' if cell else 'Sector') if is_sector_mode else 'District'}: {location_label}",
+        # Map Creation — preserve the user's centre/zoom across reruns.
+        # streamlit-folium returns the live centre/zoom; without feeding them
+        # back, every click reruns the script and the map snaps back to the
+        # default zoom. Reset only when the selected location (or UPI) changes.
+        location_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}|{upi}"
+        if st.session_state.get("map_location_key") != location_key:
+            st.session_state["map_location_key"] = location_key
+            st.session_state.pop("map_center", None)
+            st.session_state.pop("map_zoom", None)
+        saved_center = st.session_state.get("map_center") or map_center
+        saved_zoom = st.session_state.get("map_zoom") or zoom_level
+        # Animated zoom to the village: start wider, then Leaflet
+        # flyToBounds (below) zooms in visibly. Only on the first
+        # render for this village; saved centre/zoom are preset to the
+        # village so later reruns/clicks start there, not re-fly.
+        _village_bounds = None
+        _fly_to_village = False
+        if village_id and roi_geojson:
+            _vb = _feature_bbox({"geometry": roi_geojson})
+            if _vb:
+                _village_bounds = [[_vb[1], _vb[0]], [_vb[3], _vb[2]]]
+        if _village_bounds and st.session_state.get(
+                "flown_to_location_key") != location_key:
+            _fly_to_village = True
+            st.session_state["flown_to_location_key"] = location_key
+            saved_center = map_center
+            saved_zoom = 12
+            st.session_state["map_center"] = map_center
+            st.session_state["map_zoom"] = 15
+        fmap = folium.Map(location=saved_center, zoom_start=saved_zoom,
+                          tiles=_OSM_TILES, attr=_OSM_ATTR)
+        if _fly_to_village:
+            fmap.add_child(_FlyToVillage(_village_bounds))
+            # Fallback if streamlit-folium drops the custom JS: still
+            # land framed on the village bounds (Leaflet animates
+            # fitBounds where the frontend supports it).
+            fmap.fit_bounds(_village_bounds, padding=(30, 30),
+                            max_zoom=16)
+        folium.TileLayer(
+            tiles=_ESRI_IMAGERY_TILES,
+            attr=_ESRI_ATTR,
+            name="Satellite (Esri World Imagery)",
         ).add_to(fmap)
-    except Exception as exc:
-        logger.warning("ROI boundary error: %s", exc)
 
-    if cell_villages:
         try:
             folium.GeoJson(
-                {"type": "FeatureCollection", "features": [
-                    {"type": "Feature", "geometry": v["geometry"],
-                     "properties": {"village": v["name"]}}
-                    for v in cell_villages
-                ]},
-                name=f"Villages in {cell} (NISR 2022)",
-                show=True,
+                roi_geojson,
+                name=f"{location_label} Boundary",
                 style_function=lambda _: {
-                    "color": "#7b3294", "weight": 1,
-                    "fillColor": "#7b3294", "fillOpacity": 0.03,
+                    "fillColor":   "#ffd700" if is_sector_mode else "#2c7bb6",
+                    "color":       "#ff8c00" if is_sector_mode else "#1d4ed8",
+                    "weight":      3,
+                    "fillOpacity": 0.15,
                 },
-                tooltip=folium.GeoJsonTooltip(
-                    fields=["village"], aliases=["Village (Umudugudu)"]
-                ),
+                tooltip=f"{'Village' if village_id else ('Cell' if cell else 'Sector') if is_sector_mode else 'District'}: {location_label}",
             ).add_to(fmap)
         except Exception as exc:
-            logger.warning("Village layer error: %s", exc)
+            logger.warning("ROI boundary error: %s", exc)
 
-    if show_ndvi and ndvi_anomaly is not None:
-        add_ee_layer(fmap, ndvi_anomaly, {"min": -2.0, "max": 2.0, "palette": ["d7191c", "fdae61", "ffffbf", "abd9e9", "2c7bb6"]}, "Crop Vigor Z-Score Anomaly")
-
-    if show_rain:
-        add_ee_layer(fmap, rain_anomaly, {"min": -50, "max": 50, "palette": ["a6611a", "dfc27d", "f5f5f5", "80cdc1", "018571"]}, "Rainfall Anomaly %")
-
-    if show_soc:
-        add_ee_layer(fmap, soc_layer, {"min": 5, "max": 60, "palette": ["f5f5f5", "c7e9c0", "74c476", "238b45", "00441b"]}, "Soil Organic Carbon (g/kg)")
-
-    parcel_features: list[dict] = []
-    parcel_source: str | None = None  # "lais" | "ftw_backup"
-    if show_parcels:
-        if not cell:
-            st.info(
-                "Parcel boundaries are shown at cell/village level "
-                "only — a whole sector/district contains far too many "
-                "parcels to draw usefully. Select a cell (and village)."
-            )
-        else:
+        if cell_villages:
             try:
-                _fb = _feature_bbox({"geometry": roi_geojson}) if roi_geojson else None
-                if _fb is None:
-                    raise ValueError("ROI bounds unavailable")
-                _bbox = tuple(round(v, 4) for v in _fb)
-                lais_features, lais_note = fetch_lais_parcels(
-                    district, sector, cell, village or "", _bbox)
-                if lais_features:
-                    parcel_features, parcel_source = lais_features, "lais"
-                    st.caption(f"{lais_note}. {LAIS_ATTRIBUTION} "
-                               "Click a parcel to scan it.")
-                    folium.GeoJson(
-                        {"type": "FeatureCollection", "features": lais_features},
-                        name="LAIS cadastral parcels",
-                        show=True,
-                        style_function=lambda _: {
-                            "color": "#111111", "weight": 2,
-                            "fillColor": "#111111", "fillOpacity": 0,
-                        },
-                        tooltip=folium.GeoJsonTooltip(
-                            fields=["upi", "village", "size"],
-                            aliases=["UPI", "Village", "Size"],
-                            localize=True,
-                        ),
-                    ).add_to(fmap)
-                else:
-                    # LAIS timeout/error/empty -> labelled FTW backup only.
-                    ftw_features, ftw_coverage = load_ftw_backup_fields(_bbox)
-                    if ftw_features:
-                        parcel_features = ftw_features
-                        parcel_source = "ftw_backup"
-                        st.warning(
-                            "LAIS unreachable — showing predicted fields "
-                            "(FTW) as backup, not cadastral parcels. "
-                            f"({lais_note}) {len(ftw_features)} predicted "
-                            f"fields from the {ftw_coverage}. "
-                            f"{FTW_ATTRIBUTION} Click a field to scan it.")
+                folium.GeoJson(
+                    {"type": "FeatureCollection", "features": [
+                        {"type": "Feature", "geometry": v["geometry"],
+                         "properties": {"village": v["name"]}}
+                        for v in cell_villages
+                    ]},
+                    name=f"Villages in {cell} (NISR 2022)",
+                    show=True,
+                    style_function=lambda _: {
+                        "color": "#7b3294", "weight": 1,
+                        "fillColor": "#7b3294", "fillOpacity": 0.03,
+                    },
+                    tooltip=folium.GeoJsonTooltip(
+                        fields=["village"], aliases=["Village (Umudugudu)"]
+                    ),
+                ).add_to(fmap)
+            except Exception as exc:
+                logger.warning("Village layer error: %s", exc)
+
+        if show_ndvi and ndvi_anomaly is not None:
+            add_ee_layer(fmap, ndvi_anomaly, {"min": -2.0, "max": 2.0, "palette": ["d7191c", "fdae61", "ffffbf", "abd9e9", "2c7bb6"]}, "Crop Vigor Z-Score Anomaly")
+
+        if show_rain:
+            add_ee_layer(fmap, rain_anomaly, {"min": -50, "max": 50, "palette": ["a6611a", "dfc27d", "f5f5f5", "80cdc1", "018571"]}, "Rainfall Anomaly %")
+
+        if show_soc:
+            add_ee_layer(fmap, soc_layer, {"min": 5, "max": 60, "palette": ["f5f5f5", "c7e9c0", "74c476", "238b45", "00441b"]}, "Soil Organic Carbon (g/kg)")
+
+        parcel_features: list[dict] = []
+        parcel_source: str | None = None  # "lais" | "ftw_backup"
+        if show_parcels:
+            if not cell:
+                st.info(
+                    "Parcel boundaries are shown at cell/village level "
+                    "only — a whole sector/district contains far too many "
+                    "parcels to draw usefully. Select a cell (and village)."
+                )
+            else:
+                try:
+                    _fb = _feature_bbox({"geometry": roi_geojson}) if roi_geojson else None
+                    if _fb is None:
+                        raise ValueError("ROI bounds unavailable")
+                    _bbox = tuple(round(v, 4) for v in _fb)
+                    lais_features, lais_note = fetch_lais_parcels(
+                        district, sector, cell, village or "", _bbox)
+                    if lais_features:
+                        parcel_features, parcel_source = lais_features, "lais"
+                        st.caption(f"{lais_note}. {LAIS_ATTRIBUTION} "
+                                   "Click a parcel to scan it.")
                         folium.GeoJson(
-                            {"type": "FeatureCollection",
-                             "features": ftw_features},
-                            name="Predicted fields (FTW backup)",
+                            {"type": "FeatureCollection", "features": lais_features},
+                            name="LAIS cadastral parcels",
                             show=True,
                             style_function=lambda _: {
                                 "color": "#111111", "weight": 2,
-                                "dashArray": "4",
                                 "fillColor": "#111111", "fillOpacity": 0,
                             },
                             tooltip=folium.GeoJsonTooltip(
-                                fields=["area_m2", "confidence"],
-                                aliases=["Predicted area (m²)",
-                                         "FTW confidence"],
+                                fields=["upi", "village", "size"],
+                                aliases=["UPI", "Village", "Size"],
                                 localize=True,
                             ),
                         ).add_to(fmap)
                     else:
-                        st.warning(
-                            f"{lais_note} No FTW backup coverage for this "
-                            f"area ({ftw_coverage} only) — draw a plot "
-                            f"boundary to scan an area meanwhile. "
-                            f"{LAIS_ATTRIBUTION}")
-            except Exception as exc:
-                st.warning(
-                    f"Parcel boundaries unavailable: {exc}. "
-                    "Draw a plot boundary to scan an area meanwhile.")
-    selected_field = st.session_state.get("selected_field")
-    if selected_field:
-        folium.GeoJson(
-            selected_field,
-            name="Selected parcel/field",
-            style_function=lambda _: {
-                "color": "#ff0000", "weight": 3,
-                "fillColor": "#ff0000", "fillOpacity": 0.15,
-            },
+                        # LAIS timeout/error/empty -> labelled FTW backup only.
+                        ftw_features, ftw_coverage = load_ftw_backup_fields(_bbox)
+                        if ftw_features:
+                            parcel_features = ftw_features
+                            parcel_source = "ftw_backup"
+                            st.warning(
+                                "LAIS unreachable — showing predicted fields "
+                                "(FTW) as backup, not cadastral parcels. "
+                                f"({lais_note}) {len(ftw_features)} predicted "
+                                f"fields from the {ftw_coverage}. "
+                                f"{FTW_ATTRIBUTION} Click a field to scan it.")
+                            folium.GeoJson(
+                                {"type": "FeatureCollection",
+                                 "features": ftw_features},
+                                name="Predicted fields (FTW backup)",
+                                show=True,
+                                style_function=lambda _: {
+                                    "color": "#111111", "weight": 2,
+                                    "dashArray": "4",
+                                    "fillColor": "#111111", "fillOpacity": 0,
+                                },
+                                tooltip=folium.GeoJsonTooltip(
+                                    fields=["area_m2", "confidence"],
+                                    aliases=["Predicted area (m²)",
+                                             "FTW confidence"],
+                                    localize=True,
+                                ),
+                            ).add_to(fmap)
+                        else:
+                            st.warning(
+                                f"{lais_note} No FTW backup coverage for this "
+                                f"area ({ftw_coverage} only) — draw a plot "
+                                f"boundary to scan an area meanwhile. "
+                                f"{LAIS_ATTRIBUTION}")
+                except Exception as exc:
+                    st.warning(
+                        f"Parcel boundaries unavailable: {exc}. "
+                        "Draw a plot boundary to scan an area meanwhile.")
+        selected_field = st.session_state.get("selected_field")
+        if selected_field:
+            folium.GeoJson(
+                selected_field,
+                name="Selected parcel/field",
+                style_function=lambda _: {
+                    "color": "#ff0000", "weight": 3,
+                    "fillColor": "#ff0000", "fillOpacity": 0.15,
+                },
+            ).add_to(fmap)
+
+        folium.LayerControl(collapsed=False).add_to(fmap)
+        fmap.get_root().html.add_child(folium.Element(NDVI_LEGEND_HTML))
+
+        Draw(
+            export=False,
+            position="topleft",
+            draw_options={"polyline": False, "rectangle": True, "polygon": True, "circle": False, "marker": True, "circlemarker": False},
         ).add_to(fmap)
 
-    folium.LayerControl(collapsed=False).add_to(fmap)
-    fmap.get_root().html.add_child(folium.Element(NDVI_LEGEND_HTML))
+        map_data = st_folium(
+            fmap, use_container_width=True, height=540, key="farm_map",
+            returned_objects=["last_active_drawing", "last_clicked"],
+        )
+        # Pan/zoom deliberately not returned: returning centre/zoom made
+        # every map move rerun the whole app (summary, parcels, officer
+        # tab) -- the main "feels slow" cost. Clicks/drawings still
+        # rerun; the map may then recentre on the selected place.
 
-    Draw(
-        export=False,
-        position="topleft",
-        draw_options={"polyline": False, "rectangle": True, "polygon": True, "circle": False, "marker": True, "circlemarker": False},
-    ).add_to(fmap)
-
-    map_data = st_folium(
-        fmap, use_container_width=True, height=540, key="farm_map",
-        returned_objects=["last_active_drawing", "last_clicked", "center", "zoom"],
-    )
-    if map_data:
-        if map_data.get("center"):
-            st.session_state["map_center"] = [
-                map_data["center"]["lat"], map_data["center"]["lng"],
-            ]
-        if map_data.get("zoom"):
-            st.session_state["map_zoom"] = map_data["zoom"]
-
-    # Click-to-select a parcel (LAIS) or backup predicted field (FTW)
-    if show_parcels and parcel_features and map_data and map_data.get("last_clicked"):
-        clicked = map_data["last_clicked"]
-        found = find_field_at(parcel_features, clicked["lng"], clicked["lat"])
-        if found is not None:
-            st.session_state["selected_field"] = found
-            selected_field = found
-    if selected_field and ndvi_anomaly is not None:
-        try:
-            field_geom = ee.Geometry(selected_field["geometry"])
-            _parcel_stats = compute_parcel_stats(ndvi_anomaly, field_geom)
-            _props = selected_field.get("properties", {})
-            _parcel_stats["upi"] = _props.get("upi")
-            st.session_state["last_parcel_stats"] = _parcel_stats
-            if _props.get("source") == "ftw_backup":
-                _show_parcel_stats(
-                    "🎯 Selected Field Analytics (FTW predicted field — "
-                    "backup, not a cadastral parcel)",
-                    _parcel_stats,
-                )
-                _conf = _props.get("confidence")
-                st.caption(
-                    "Predicted field shown because LAIS was unreachable. "
-                    + (f"FTW confidence {round(float(_conf), 1)}. "
-                       if _conf is not None else "")
-                    + FTW_ATTRIBUTION)
+        _t0 = time.perf_counter()
+        with st.spinner("Computing geospatial indicators..."):
+            # Cached summary: identical location+dates reuse baseline/stats
+            # instead of recomputing on every rerun (map clicks included).
+            summary = get_anomaly_summary(
+                district, sector, cell, village_id,
+                str(start_date), str(end_date))
+            ndvi_anomaly = summary["z_image"]
+            stress_km2 = summary["stress_km2"]
+            baseline_mean = summary["baseline_mean"]
+            ndmi_mean = summary["ndmi_mean"]
+            n_images = summary["n_images"]
+            clear_info = summary.get("clear_info")
+            summary_scale = summary["scale"]
+            total_cropland_km2 = get_total_cropland_km2(district, sector, cell, village_id)
+            stress_pct = round((stress_km2 / total_cropland_km2 * 100), 1) if total_cropland_km2 > 0 else 0.0
+            # Optional layers are lazy: EE graphs built only when toggled.
+            rain_anomaly = compute_rain_anomaly(roi, start_date, end_date) if show_rain else None
+            soc_layer = get_soc_layer(roi) if show_soc else None
+            # Rain stats feed the evidence panel, so they are always shown --
+            # but cached per location+dates. SOC is computed only when its
+            # layer is on; otherwise CSV honestly says "not computed".
+            rain_pct, rain_label = get_rain_stats(
+                district, sector, cell, village_id,
+                str(start_date), str(end_date))
+            if show_soc:
+                soc_val, soc_label = get_soc_stats(district, sector, cell, village_id)
             else:
-                _show_parcel_stats(
-                    f"🎯 Selected Parcel Analytics (LAIS UPI {_props.get('upi') or '—'})",
-                    _parcel_stats,
-                )
-                st.caption(
-                    f"{_props.get('village') or ''} · {_props.get('cell') or ''} · "
-                    f"{_props.get('sector') or ''} · LAIS size {_props.get('size')}. "
-                    f"{LAIS_ATTRIBUTION}")
-            if st.button("Clear selected parcel"):
-                st.session_state.pop("selected_field", None)
-                st.rerun()
-        except Exception as exc:
-            st.warning(f"Selected parcel metrics error: {exc}")
+                soc_val, soc_label = None, "— enable SOC layer"
+        _elapsed = time.perf_counter() - _t0
+        if _fast:
+            _fast_slot.empty()
+            st.caption(
+                f"⚡ Instant card above was precomputed "
+                f"{_fast['computed_at']} (window {_fast['window_start']} "
+                f"→ {_fast['window_end']}); live result below uses your "
+                f"selected dates {start_date} → {end_date}.")
+        st.caption(
+            f"Summary areas at {summary_scale} m scale (district 30 m / "
+            f"sector 20 m / cell & village 10 m; stressed and total use the "
+            f"same scale). Indicators ready in {_elapsed:.1f}s "
+            f"({'cached' if _elapsed < 2 else 'computed'}; first load for a "
+            f"new area/date range is slower)."
+        )
 
-    # Location Details Section
-    st.markdown("### 📍 Farm Location Details")
-    lc1, lc2, lc3, lc4 = st.columns(4)
-    lc1.metric("Sector (Umurenge)", sector if sector != "All Sectors" else "Not specified")
-    lc2.metric("Cell (Akagari)", cell or "Not specified")
-    lc3.metric("Village (Umudugudu)", village or ("All villages" if cell else "Not specified"))
-    lc4.metric("UPI Parcel ID", upi or "Draw on map")
+        if ndvi_anomaly is None or n_images == 0:
+            st.warning(
+                "No Sentinel-2 scenes in the selected date range for this area "
+                "(scene cloud cover < 30%). Widen the date range; no stress "
+                "statistics are shown for an empty window."
+            )
 
-    # Plot analytics based on drawn geometry (same stats as selected field)
-    plot_z_val: float | None = None
-    if map_data and map_data.get("last_active_drawing"):
-        drawing = map_data["last_active_drawing"]
-        try:
-            geom_type = drawing["geometry"]["type"]
-            coords    = drawing["geometry"]["coordinates"]
-            farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
-            if ndvi_anomaly is not None:
-                stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
-                st.session_state["last_parcel_stats"] = stats
-                plot_z_val = stats["median_z"]
-                _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
-                if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
-                    st.warning(
-                        "No clear cropland pixels inside the drawn boundary "
-                        "in this date range — widen the dates or check the "
-                        "boundary covers cropland."
+        # Verdict card FIRST (step 1): plain-language summary before any
+        # technical numbers. Same thresholds as the advisory below.
+        _vkey, _akey, _vcolour = verdict_keys(stress_pct, n_images)
+        _ci = clear_info if isinstance(clear_info, dict) else {}
+        _level = confidence_level(
+            n_images, _ci.get("median_age_days"), _ci.get("coverage_pct"))
+        _chips = [
+            f"{location_label} · {season_display}",
+            f"{stress_pct}% {_t('stressed_share')}",
+            f"{_t('confidence')}: {_t('confidence_' + _level)} "
+            f"({n_images} {_t('images')})",
+        ]
+        _age = age_phrase(_lang(), _ci.get("median_age_days"))
+        if _age:
+            _chips.append(f"{_t('last_clear')}: {_age}")
+        if _ci.get("coverage_pct") is not None:
+            _chips.append(
+                f"{_ci['coverage_pct']}% {_t('clear_coverage')}")
+        _verdict_slot.markdown(
+            f'<div class="ag-verdict" style="border-left-color:{_vcolour}">'
+            f"<h3>{html.escape(_t('verdict_heading'))} — "
+            f"{html.escape(str(location_label))}</h3>"
+            f"<p><b>{html.escape(_t(_vkey))}</b></p>"
+            f"<p>{html.escape(_t(_akey))}</p>"
+            + "".join(f'<span class="ag-chip">{html.escape(c)}</span>'
+                      for c in _chips)
+            + "</div>",
+            unsafe_allow_html=True)
+        if _ci.get("error"):
+            st.caption(
+                "Latest-clear cloud-gap fill unavailable this run "
+                f"({_ci['error']}); seasonal composite shown as before.")
+        elif _ci:
+            st.caption(
+                f"Cloud gaps: pixels the seasonal composite could not see "
+                f"are filled from the most recent clear Sentinel-2 view "
+                f"within {_ci.get('window_days')} days (real observations, "
+                f"never interpolated); age/coverage above. / Ibicu: "
+                f"ibyihishwe byuzuzwa n'ifoto iheruka igaragara neza.")
+
+
+        if show_ndvi and not _map_had_ndvi and ndvi_anomaly is not None:
+            _layer_key = f"{district}|{sector}|{cell or ''}|{village_id or ''}|{start_date}|{end_date}"
+            if st.session_state.get("ndvi_layer_added_for") != _layer_key:
+                st.session_state["ndvi_layer_added_for"] = _layer_key
+                st.rerun()  # cache hit: redraw map with NDVI overlay, no re-fly
+        # Click-to-select a parcel (LAIS) or backup predicted field (FTW)
+        if show_parcels and parcel_features and map_data and map_data.get("last_clicked"):
+            clicked = map_data["last_clicked"]
+            found = find_field_at(parcel_features, clicked["lng"], clicked["lat"])
+            if found is not None:
+                st.session_state["selected_field"] = found
+                selected_field = found
+        if selected_field and ndvi_anomaly is not None:
+            try:
+                field_geom = ee.Geometry(selected_field["geometry"])
+                _parcel_stats = compute_parcel_stats(ndvi_anomaly, field_geom)
+                _props = selected_field.get("properties", {})
+                _parcel_stats["upi"] = _props.get("upi")
+                st.session_state["last_parcel_stats"] = _parcel_stats
+                if _props.get("source") == "ftw_backup":
+                    _show_parcel_stats(
+                        "🎯 Selected Field Analytics (FTW predicted field — "
+                        "backup, not a cadastral parcel)",
+                        _parcel_stats,
                     )
-            else:
-                st.info("Drawn boundary received, but no stress image is available for this date range.")
-        except Exception as exc:
-            st.warning(f"Plot metrics error: {exc}")
+                    _conf = _props.get("confidence")
+                    st.caption(
+                        "Predicted field shown because LAIS was unreachable. "
+                        + (f"FTW confidence {round(float(_conf), 1)}. "
+                           if _conf is not None else "")
+                        + FTW_ATTRIBUTION)
+                else:
+                    _show_parcel_stats(
+                        f"🎯 Selected Parcel Analytics (LAIS UPI {_props.get('upi') or '—'})",
+                        _parcel_stats,
+                    )
+                    st.caption(
+                        f"{_props.get('village') or ''} · {_props.get('cell') or ''} · "
+                        f"{_props.get('sector') or ''} · LAIS size {_props.get('size')}. "
+                        f"{LAIS_ATTRIBUTION}")
+                if st.button("Clear selected parcel"):
+                    st.session_state.pop("selected_field", None)
+                    st.rerun()
+            except Exception as exc:
+                st.warning(f"Selected parcel metrics error: {exc}")
 
-    st.markdown("---")
+        # UPI entry under the map (mockup). The lookup above reads
+        # session state, so typing here reruns and resolves the parcel.
+        st.markdown("#### " + _t("upi_heading"))
+        st.text_input(_t("upi"), key="upi_input",
+                      placeholder="e.g., 3/03/04/01/123")
 
-    # Time-Series + Agronomic Advisory
-    chart_col, advisory_col = st.columns([2, 1])
-
-    with chart_col:
-        st.subheader(f"📈 Cropland NDVI — {location_label}  ({season_label})")
-        try:
-            with st.spinner("Fetching time-series…"):
-                ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell, village_id)
-
-            if ts_df.empty:
-                st.info(ts_reason or "No Sentinel-2 observations in the selected range.")
-            else:
-                # Points + line: a single weekly composite must still be
-                # visible (a lone line-chart point draws nothing).
-                chart_df = ts_df[["NDVI", "Seasonal Baseline"]].reset_index()
-                long_df = chart_df.melt(
-                    id_vars="date", var_name="Series", value_name="NDVI value",
-                )
-                st.scatter_chart(
-                    long_df, x="date", y="NDVI value", color="Series",
-                    y_label="NDVI",
-                )
-                if len(ts_df) > 1:
-                    st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
-                if ts_reason:
-                    st.caption(ts_reason)
-                st.caption(
-                    f"Cropland NDVI, weekly median composites "
-                    f"({len(ts_df)} point{'s' if len(ts_df) != 1 else ''}) · "
-                    f"Baseline = {season_label} median 2019–2024 "
-                    f"({round(ts_baseline, 3)})."
-                )
-        except Exception as exc:
-            st.warning(f"Time-series error: {exc}")
-
-    with advisory_col:
-        st.subheader("💡 Agronomic Advisory")
-        # Evidence panel — explains WHY the alert is firing
-        with st.expander("🔍 Why is this alert firing?", expanded=stress_pct > HIGH_ALERT_PCT):
-            st.markdown("**Evidence summary:**")
-            ev = []
+        with st.expander(_t("technical"), expanded=False):
+            # KPI Row
             if stress_pct > HIGH_ALERT_PCT:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ threshold (app high-alert band: >15%; validate locally before acting)")
+                alert_label, alert_color = "🔴 High Alert", "inverse"
             elif stress_pct > MODERATE_ALERT_PCT:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ (moderate concern)")
+                alert_label, alert_color = "🟡 Moderate", "off"
             else:
-                ev.append(f"• **NDVI Z-score:** {stress_pct}% stressed — within normal seasonal variation")
+                alert_label, alert_color = "🟢 Normal", "normal"
 
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(_t("selected_area"), location_label)
+            k2.metric(_t("season"), season_display)
+            k3.metric(_t("cropland_stress"), f"{stress_km2} km²  ({stress_pct}%)", delta=alert_label, delta_color=alert_color)
+            k4.metric(_t("total_cropland"), f"{total_cropland_km2} km²", delta=f"Baseline NDVI {round(baseline_mean, 3)}" if baseline_mean else "—")
+
+            # Confidence: scene count, reduced when the latest clear view
+            # is old or coverage is patchy (agriscan_ui.confidence_level).
+            _conf_icon = {"high": "🟢", "medium": "🟡",
+                          "low": "🔴", "none": "⚠️"}[_level]
+            confidence_label = (
+                f"{_conf_icon} {_t('confidence_' + _level)} "
+                f"({n_images} {_t('images')})")
+            confidence_color = {"high": "normal", "medium": "off",
+                                "low": "inverse", "none": "inverse"}[_level]
+
+            # NDMI interpretation
             if ndmi_mean < -0.15:
-                ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — significant vegetation water deficit detected")
+                ndmi_label = "🔴 Severe water stress"
             elif ndmi_mean < -0.05:
-                ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — mild reduction in vegetation water content")
+                ndmi_label = "🟡 Mild water stress"
+            elif ndmi_mean > 0.05:
+                ndmi_label = "🔵 Good water content"
             else:
-                ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — vegetation water content within normal range")
+                ndmi_label = "🟢 Normal water content"
 
-            if rain_pct is None:
-                ev.append("• **Rainfall:** not computed for this window — do not treat as zero")
-            elif rain_pct < -20:
-                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — corroborates crop stress")
-            elif rain_pct < -10:
-                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — possible contributing factor")
+            kn1, kn2 = st.columns(2)
+            kn1.metric(_t("data_confidence"), confidence_label,
+                       delta="Sentinel-2 scenes in window (scene cloud <30%, SCL pixel masking)",
+                       delta_color=confidence_color)
+            kn2.metric(_t("vegetation_water"), f"{round(ndmi_mean, 3):+.3f}",
+                       delta=ndmi_label,
+                       delta_color="inverse" if ndmi_mean < -0.05 else "normal")
+
+            if show_rain or show_soc:
+                kr1, kr2 = st.columns(2)
+                if show_rain:
+                    kr1.metric(_t("rainfall_anomaly"), f"{rain_pct}%" if rain_pct is not None else "N/A", delta=rain_label,
+                               delta_color="inverse" if (rain_pct is not None and rain_pct < -20) else ("off" if (rain_pct is not None and rain_pct < -10) else "normal"))
+                if show_soc:
+                    kr2.metric(_t("soil_carbon"), f"{soc_val} g/kg" if soc_val is not None else "N/A", delta=soc_label,
+                               delta_color="inverse" if (soc_val is not None and soc_val < 20) else ("off" if (soc_val is not None and soc_val < 40) else "normal"))
+
+        with st.expander(_t("technical") + " · NDVI", expanded=False):
+            # Location Details Section
+            st.markdown("### " + _t("location_details"))
+            lc1, lc2, lc3, lc4 = st.columns(4)
+            lc1.metric(_t("sector"), sector if sector != "All Sectors" else _t("not_specified"))
+            lc2.metric(_t("cell"), cell or _t("not_specified"))
+            lc3.metric(_t("village"), village or (_t("all_villages") if cell else _t("not_specified")))
+            lc4.metric("UPI", upi or "—")
+
+            # Plot analytics based on drawn geometry (same stats as selected field)
+            plot_z_val: float | None = None
+            if map_data and map_data.get("last_active_drawing"):
+                drawing = map_data["last_active_drawing"]
+                try:
+                    geom_type = drawing["geometry"]["type"]
+                    coords    = drawing["geometry"]["coordinates"]
+                    farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
+                    if ndvi_anomaly is not None:
+                        stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
+                        st.session_state["last_parcel_stats"] = stats
+                        plot_z_val = stats["median_z"]
+                        _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
+                        if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
+                            st.warning(
+                                "No clear cropland pixels inside the drawn boundary "
+                                "in this date range — widen the dates or check the "
+                                "boundary covers cropland."
+                            )
+                    else:
+                        st.info("Drawn boundary received, but no stress image is available for this date range.")
+                except Exception as exc:
+                    st.warning(f"Plot metrics error: {exc}")
+
+            st.markdown("---")
+
+            # Time-Series + Agronomic Advisory
+            chart_col, advisory_col = st.columns([2, 1])
+
+            with chart_col:
+                st.subheader(f"📈 Cropland NDVI — {location_label}  ({season_label})")
+                try:
+                    with st.spinner("Fetching time-series…"):
+                        ts_df, ts_baseline, ts_reason = get_ndvi_timeseries(district, sector, str(start_date), str(end_date), cell, village_id)
+
+                    if ts_df.empty:
+                        st.info(ts_reason or "No Sentinel-2 observations in the selected range.")
+                    else:
+                        # Points + line: a single weekly composite must still be
+                        # visible (a lone line-chart point draws nothing).
+                        chart_df = ts_df[["NDVI", "Seasonal Baseline"]].reset_index()
+                        long_df = chart_df.melt(
+                            id_vars="date", var_name="Series", value_name="NDVI value",
+                        )
+                        st.scatter_chart(
+                            long_df, x="date", y="NDVI value", color="Series",
+                            y_label="NDVI",
+                        )
+                        if len(ts_df) > 1:
+                            st.line_chart(ts_df[["NDVI", "Seasonal Baseline"]], y_label="NDVI")
+                        if ts_reason:
+                            st.caption(ts_reason)
+                        st.caption(
+                            f"Cropland NDVI, weekly median composites "
+                            f"({len(ts_df)} point{'s' if len(ts_df) != 1 else ''}) · "
+                            f"Baseline = {season_label} median 2019–2024 "
+                            f"({round(ts_baseline, 3)})."
+                        )
+                except Exception as exc:
+                    st.warning(f"Time-series error: {exc}")
+
+            with advisory_col:
+                st.subheader("💡 Agronomic Advisory")
+                # Evidence panel — explains WHY the alert is firing
+                with st.expander("🔍 Why is this alert firing?", expanded=stress_pct > HIGH_ALERT_PCT):
+                    st.markdown("**Evidence summary:**")
+                    ev = []
+                    if stress_pct > HIGH_ALERT_PCT:
+                        ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ threshold (app high-alert band: >15%; validate locally before acting)")
+                    elif stress_pct > MODERATE_ALERT_PCT:
+                        ev.append(f"• **NDVI Z-score:** {stress_pct}% of cropland below −1σ (moderate concern)")
+                    else:
+                        ev.append(f"• **NDVI Z-score:** {stress_pct}% stressed — within normal seasonal variation")
+
+                    if ndmi_mean < -0.15:
+                        ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — significant vegetation water deficit detected")
+                    elif ndmi_mean < -0.05:
+                        ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — mild reduction in vegetation water content")
+                    else:
+                        ev.append(f"• **NDMI:** {round(ndmi_mean,3):+.3f} — vegetation water content within normal range")
+
+                    if rain_pct is None:
+                        ev.append("• **Rainfall:** not computed for this window — do not treat as zero")
+                    elif rain_pct < -20:
+                        ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — corroborates crop stress")
+                    elif rain_pct < -10:
+                        ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — possible contributing factor")
+                    else:
+                        ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — rainfall not a primary stress driver")
+
+                    if n_images < 3:
+                        ev.append(f"• **⚠️ Confidence:** Only {n_images} Sentinel-2 scene(s) in window — interpret with caution")
+                    else:
+                        ev.append(f"• **Confidence:** Based on {n_images} Sentinel-2 scenes in window, SCL cloud/shadow pixels masked")
+
+                    ev.append(f"• **Baseline:** {season_label} mean NDVI 2019–2024 = {round(baseline_mean,3)} (current window is a median; z-score uses baseline mean/std)")
+                    for e in ev:
+                        st.markdown(e)
+                if stress_pct > HIGH_ALERT_PCT:
+                    st.warning(f"**🔴 High Alert:** {stress_km2} km² (**{stress_pct}% of cropland**) under severe stress.")
+                    st.markdown("- **Field inspection:** Dispatch extension agents.\n- **Irrigation:** Prioritise deficit zones.\n- **Fertiliser:** Check nitrogen in stressed parcels.")
+                elif stress_pct > MODERATE_ALERT_PCT:
+                    st.info(f"**🟡 Moderate Alert:** {stress_km2} km² ({stress_pct}% of cropland) showing stress.")
+                    st.markdown("- **Spot checks:** Visit highlighted cells within the week.\n- **Cross-check:** Compare with CHIRPS rainfall layer.")
+                else:
+                    st.success(f"**🟢 Stable:** {stress_pct}% cropland stressed — within normal variation.")
+                    st.markdown("- **Routine monitoring:** Continue bi-weekly tracking.")
+
+        # Farmer Summary & Export Options
+        st.markdown("---")
+        st.subheader(_t("farmer_summary"))
+        fc1, fc2 = st.columns(2)
+        with fc1:
+            st.markdown("#### " + _t("field_status"))
+            if plot_z_val is not None:
+                if plot_z_val < SEVERE_STRESS_ZSCORE:
+                    st.error("🔴 **Urgent:** Heavy crop stress. Check moisture or pests immediately.")
+                elif plot_z_val < -0.5:
+                    st.warning("🟡 **Caution:** Growth slowing. Check soil nutrients or water.")
+                else:
+                    st.success("🟢 **Thriving:** Crops healthy. Keep up regular management!")
             else:
-                ev.append(f"• **Rainfall:** {rain_pct}% vs same-calendar-window baseline — rainfall not a primary stress driver")
+                st.info("💡 Draw your farm boundary on the map for a personalised health check.")
 
-            if n_images < 3:
-                ev.append(f"• **⚠️ Confidence:** Only {n_images} Sentinel-2 scene(s) in window — interpret with caution")
+        with fc2:
+            st.markdown("#### " + _t("extension_alert"))
+            sms = f"Agri-Scan [{location_label}] {season_label}: "
+            if stress_pct > HIGH_ALERT_PCT:
+                sms += f"🔴 {stress_pct}% of cropland under severe Z-score stress. Contact agronomist."
+            elif stress_pct > MODERATE_ALERT_PCT:
+                sms += f"🟡 {stress_pct}% of cropland showing stress. Monitor closely."
             else:
-                ev.append(f"• **Confidence:** Based on {n_images} Sentinel-2 scenes in window, SCL cloud/shadow pixels masked")
+                sms += "✅ Conditions stable. Routine monitoring advised."
+            st.info(sms)
 
-            ev.append(f"• **Baseline:** {season_label} mean NDVI 2019–2024 = {round(baseline_mean,3)} (current window is a median; z-score uses baseline mean/std)")
-            for e in ev:
-                st.markdown(e)
-        if stress_pct > HIGH_ALERT_PCT:
-            st.warning(f"**🔴 High Alert:** {stress_km2} km² (**{stress_pct}% of cropland**) under severe stress.")
-            st.markdown("- **Field inspection:** Dispatch extension agents.\n- **Irrigation:** Prioritise deficit zones.\n- **Fertiliser:** Check nitrogen in stressed parcels.")
-        elif stress_pct > MODERATE_ALERT_PCT:
-            st.info(f"**🟡 Moderate Alert:** {stress_km2} km² ({stress_pct}% of cropland) showing stress.")
-            st.markdown("- **Spot checks:** Visit highlighted cells within the week.\n- **Cross-check:** Compare with CHIRPS rainfall layer.")
+    with tab_officer:
+        # Fragment: officer widgets rerun only this tab, not the map /
+        # Earth Engine summary above.
+        if hasattr(st, "fragment"):
+            @st.fragment
+            def _officer_tab():
+                officer_workflow(
+                    district, sector, cell, village, village_id,
+                    cell_villages, start_date, end_date, location_label,
+                    season_label, stress_pct, stress_km2,
+                    total_cropland_km2, n_images, supabase)
+            _officer_tab()
         else:
-            st.success(f"**🟢 Stable:** {stress_pct}% cropland stressed — within normal variation.")
-            st.markdown("- **Routine monitoring:** Continue bi-weekly tracking.")
-
-    # Farmer Summary & Export Options
-    st.markdown("---")
-    st.subheader("🌾 Farmer-Friendly Summary (Amakuru y'Ubuhinzi)")
-    fc1, fc2 = st.columns(2)
-    with fc1:
-        st.markdown("#### 🚦 Simple Field Status")
-        if plot_z_val is not None:
-            if plot_z_val < SEVERE_STRESS_ZSCORE:
-                st.error("🔴 **Urgent:** Heavy crop stress. Check moisture or pests immediately.")
-            elif plot_z_val < -0.5:
-                st.warning("🟡 **Caution:** Growth slowing. Check soil nutrients or water.")
-            else:
-                st.success("🟢 **Thriving:** Crops healthy. Keep up regular management!")
-        else:
-            st.info("💡 Draw your farm boundary on the map for a personalised health check.")
-
-    with fc2:
-        st.markdown("#### 📱 Extension Alert")
-        sms = f"Agri-Scan [{location_label}] {season_label}: "
-        if stress_pct > HIGH_ALERT_PCT:
-            sms += f"🔴 {stress_pct}% of cropland under severe Z-score stress. Contact agronomist."
-        elif stress_pct > MODERATE_ALERT_PCT:
-            sms += f"🟡 {stress_pct}% of cropland showing stress. Monitor closely."
-        else:
-            sms += "✅ Conditions stable. Routine monitoring advised."
-        st.info(sms)
-
-    officer_workflow(district, sector, cell, village, village_id,
-                     cell_villages, start_date, end_date, location_label,
-                     season_label, stress_pct, stress_km2,
-                     total_cropland_km2, n_images, supabase)
+            officer_workflow(district, sector, cell, village, village_id,
+                             cell_villages, start_date, end_date,
+                             location_label, season_label, stress_pct,
+                             stress_km2, total_cropland_km2, n_images,
+                             supabase)
 
     # ── Exports ───────────────────────────────────────────────────────────────
     st.sidebar.markdown("---")
-    st.sidebar.header("📥 Export")
+    st.sidebar.header(_t("export_header"))
     try:
         st.sidebar.download_button(
             "⬇ Boundary (GeoJSON)",
