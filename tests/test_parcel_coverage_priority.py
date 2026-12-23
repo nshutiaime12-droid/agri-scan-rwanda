@@ -110,3 +110,57 @@ class ParcelTimeFillTests(unittest.TestCase):
         for key in ("parcel_last_clear", "parcel_oldest_clear"):
             self.assertIn(key, LABELS["rw"])
             self.assertIn(key, LABELS["en"])
+
+
+class ParcelTitleAndZoomTests(unittest.TestCase):
+    """Parcel card titles localised + zoom-to-parcel helpers
+    (Nshuti preview test, 23-24 Dec 2026)."""
+
+    def test_title_labels_both_languages(self):
+        for key in ("parcel_analytics_title", "field_analytics_title",
+                    "drawn_plot_title"):
+            self.assertIn(key, LABELS["rw"])
+            self.assertIn(key, LABELS["en"])
+        self.assertNotIn("Selected Parcel Analytics",
+                         LABELS["rw"]["parcel_analytics_title"])
+        self.assertEqual(set(LABELS["rw"]), set(LABELS["en"]))
+
+    def _feature(self, coords, props=None):
+        return {"type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": [coords]},
+                "properties": props or {}}
+
+    def test_bounds_lat_lon_order(self):
+        from agriscan_ui import parcel_bounds
+        f = self._feature([[30.0, -2.0], [30.01, -2.0],
+                           [30.01, -1.99], [30.0, -2.0]])
+        self.assertEqual(parcel_bounds(f), [[-2.0, 30.0], [-1.99, 30.01]])
+
+    def test_tiny_parcel_expanded_to_min_span(self):
+        from agriscan_ui import parcel_bounds
+        f = self._feature([[30.0, -2.0], [30.0001, -2.0],
+                           [30.0001, -1.9999], [30.0, -2.0]])
+        (south, west), (north, east) = parcel_bounds(f)
+        self.assertAlmostEqual(east - west, 0.0004)
+        self.assertAlmostEqual(north - south, 0.0004)
+
+    def test_bounds_none_without_coords(self):
+        from agriscan_ui import parcel_bounds
+        self.assertIsNone(parcel_bounds({"geometry": {}, "properties": {}}))
+        self.assertIsNone(parcel_bounds({}))
+
+    def test_identity_upi_id_and_bounds(self):
+        from agriscan_ui import parcel_identity
+        ring = [[30.0, -2.0], [30.01, -2.0], [30.01, -1.99], [30.0, -2.0]]
+        self.assertEqual(
+            parcel_identity(self._feature(ring, {"upi": "3/03/04/01/123"})),
+            "parcel:3/03/04/01/123")
+        self.assertEqual(
+            parcel_identity(self._feature(
+                ring, {"id": 42, "source": "ftw_backup"})),
+            "ftw_backup:42")
+        a = parcel_identity(self._feature(ring))
+        b = parcel_identity(self._feature(ring))
+        self.assertEqual(a, b)
+        other = [[31.0, -2.0], [31.01, -2.0], [31.01, -1.99], [31.0, -2.0]]
+        self.assertNotEqual(a, parcel_identity(self._feature(other)))

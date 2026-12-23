@@ -74,6 +74,9 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_not_enough": "⚠️ Igice cyagaragaye neza ni gito cyane — nta gisubizo gihamye kuri uyu murima muri iki gihe.",
         "parcel_last_clear": "Iheruka kubona neza (hagati)",
         "parcel_oldest_clear": "Iya kera kurusha izindi yakoreshejwe",
+        "parcel_analytics_title": "🎯 Isesengura ry'umurima wahisemo",
+        "field_analytics_title": "🎯 Isesengura ry'umurima wahisemo (FTW — uburyo bw'inyongera, si umurima wemewe)",
+        "drawn_plot_title": "🎯 Isesengura ry'ahantu washushanyije",
         "coverage_most": "Umurima wose wagaragaye neza.",
         "coverage_part": "Ibicu byahishe igice cy'umurima — ibisubizo ni iby'igice cyagaragaye.",
         "coverage_much": "Ibicu byahishe umurima cyane — ibisubizo ni ibyo kwitondera.",
@@ -178,6 +181,9 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_not_enough": "⚠️ Less than half of this parcel was seen clearly — no firm verdict for this parcel in this window.",
         "parcel_last_clear": "Last clear view (median)",
         "parcel_oldest_clear": "Oldest clear view used",
+        "parcel_analytics_title": "🎯 Selected Parcel Analytics",
+        "field_analytics_title": "🎯 Selected Field Analytics (FTW predicted field — backup, not a cadastral parcel)",
+        "drawn_plot_title": "🎯 Drawn Plot Analytics",
         "coverage_most": "Most of the field was seen clearly.",
         "coverage_part": "Clouds hid part of the field — result covers the part seen.",
         "coverage_much": "Clouds hid much of the field — treat the result with caution.",
@@ -295,6 +301,59 @@ def age_phrase(lang: str, median_age_days: float | None) -> str | None:
 
 
 PARCEL_MIN_CLEAR_COVERAGE_PCT = 50.0
+
+
+def parcel_bounds(feature: dict,
+                  min_span_deg: float = 0.0004) -> list | None:
+    """Leaflet bounds [[south, west], [north, east]] for a parcel.
+
+    Tiny parcels are expanded to a minimum span (~45 m) so fitBounds
+    frames the parcel with a little context instead of zooming to a
+    point. None when the feature has no usable coordinates.
+    """
+    coords: list = []
+
+    def _walk(obj):
+        if isinstance(obj, (list, tuple)):
+            if len(obj) == 2 and all(
+                    isinstance(v, (int, float)) for v in obj):
+                coords.append(obj)
+            else:
+                for item in obj:
+                    _walk(item)
+
+    _walk((feature.get("geometry") or {}).get("coordinates", []))
+    if not coords:
+        return None
+    west = min(c[0] for c in coords)
+    east = max(c[0] for c in coords)
+    south = min(c[1] for c in coords)
+    north = max(c[1] for c in coords)
+    if east - west < min_span_deg:
+        mid = (west + east) / 2
+        west, east = mid - min_span_deg / 2, mid + min_span_deg / 2
+    if north - south < min_span_deg:
+        mid = (south + north) / 2
+        south, north = mid - min_span_deg / 2, mid + min_span_deg / 2
+    return [[south, west], [north, east]]
+
+
+def parcel_identity(feature: dict) -> str:
+    """Stable identity for a selected parcel/field.
+
+    UPI (LAIS) or id (FTW) when present, else the rounded bounds.
+    Used to zoom to a parcel once when it is newly selected, not on
+    every rerun.
+    """
+    props = feature.get("properties") or {}
+    for key in ("upi", "id"):
+        if props.get(key):
+            return f"{props.get('source') or 'parcel'}:{props[key]}"
+    bounds = parcel_bounds(feature)
+    if bounds is None:
+        return "parcel:unknown"
+    flat = [round(v, 6) for pair in bounds for v in pair]
+    return "parcel:bounds:" + ",".join(str(v) for v in flat)
 
 
 def parcel_coverage(clear_pixels: int | None,

@@ -20,7 +20,8 @@ from supabase import create_client, Client
 from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PARCEL_LATEST_CLEAR_WINDOW_DAYS, PROVINCES,
     age_phrase, confidence_level, coverage_key, label as _label,
-    parcel_confidence_level, parcel_coverage, precomputed_summary,
+    parcel_bounds, parcel_confidence_level, parcel_coverage,
+    parcel_identity, precomputed_summary,
     province_of_district,
     verdict_keys,
 )
@@ -2571,6 +2572,25 @@ def main() -> None:
                     "fillColor": "#ff0000", "fillOpacity": 0.15,
                 },
             ).add_to(fmap)
+            # Zoom to the parcel once when it is newly selected (click
+            # or UPI), like the village flight. Identity-keyed, so
+            # later reruns/clicks never re-fly or fight the user's own
+            # pan/zoom; saved centre/zoom preset to the parcel so the
+            # next rerun starts framed on it. Added after the village
+            # flight, so a parcel selection wins over the area view.
+            _parcel_id = parcel_identity(selected_field)
+            if st.session_state.get("flown_to_parcel_key") != _parcel_id:
+                _pb = parcel_bounds(selected_field)
+                if _pb:
+                    st.session_state["flown_to_parcel_key"] = _parcel_id
+                    fmap.add_child(_FlyToVillage(
+                        _pb, max_zoom=18, duration=1.2))
+                    # Fallback if streamlit-folium drops the custom JS.
+                    fmap.fit_bounds(_pb, padding=(40, 40), max_zoom=18)
+                    st.session_state["map_center"] = [
+                        (_pb[0][0] + _pb[1][0]) / 2,
+                        (_pb[0][1] + _pb[1][1]) / 2]
+                    st.session_state["map_zoom"] = 17
 
         folium.LayerControl(collapsed=False).add_to(fmap)
         fmap.get_root().html.add_child(folium.Element(NDVI_LEGEND_HTML))
@@ -2693,8 +2713,17 @@ def main() -> None:
             clicked = map_data["last_clicked"]
             found = find_field_at(parcel_features, clicked["lng"], clicked["lat"])
             if found is not None:
+                _prev = st.session_state.get("selected_field")
                 st.session_state["selected_field"] = found
                 selected_field = found
+                if (_prev is None
+                        or parcel_identity(_prev) != parcel_identity(found)):
+                    # The map above already rendered without this
+                    # parcel; rerun once so it re-renders framed on
+                    # the parcel (zoom block at map render). Same
+                    # parcel again: no rerun, no loop -- last_clicked
+                    # persists across reruns, identity stops repeats.
+                    st.rerun()
         if selected_field and ndvi_anomaly is not None:
             try:
                 field_geom = ee.Geometry(selected_field["geometry"])
@@ -2709,8 +2738,7 @@ def main() -> None:
                 st.session_state["last_parcel_stats"] = _parcel_stats
                 if _props.get("source") == "ftw_backup":
                     _show_parcel_stats(
-                        "🎯 Selected Field Analytics (FTW predicted field — "
-                        "backup, not a cadastral parcel)",
+                        _t("field_analytics_title"),
                         _parcel_stats,
                     )
                     _conf = _props.get("confidence")
@@ -2721,7 +2749,8 @@ def main() -> None:
                         + FTW_ATTRIBUTION)
                 else:
                     _show_parcel_stats(
-                        f"🎯 Selected Parcel Analytics (LAIS UPI {_props.get('upi') or '—'})",
+                        f"{_t('parcel_analytics_title')} "
+                        f"(LAIS UPI {_props.get('upi') or '—'})",
                         _parcel_stats,
                     )
                     st.caption(
@@ -2730,6 +2759,7 @@ def main() -> None:
                         f"{LAIS_ATTRIBUTION}")
                 if st.button("Clear selected parcel"):
                     st.session_state.pop("selected_field", None)
+                    st.session_state.pop("flown_to_parcel_key", None)
                     st.rerun()
             except Exception as exc:
                 st.warning(f"Selected parcel metrics error: {exc}")
@@ -2818,7 +2848,7 @@ def main() -> None:
                         stats["clear_info"] = _pclear
                         st.session_state["last_parcel_stats"] = stats
                         plot_z_val = stats["median_z"]
-                        _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
+                        _show_parcel_stats(_t("drawn_plot_title"), stats)
                         if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
                             st.warning(
                                 "No clear pixels inside the drawn boundary "
