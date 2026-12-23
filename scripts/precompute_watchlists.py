@@ -19,6 +19,10 @@ Usage:
   # one district, or everything (416 sectors, resumable)
   python scripts/precompute_watchlists.py --district Bugesera
   python scripts/precompute_watchlists.py --all
+
+  # nightly priority districts only (95 of 416 sectors)
+
+  python scripts/precompute_watchlists.py --priority-districts
   # also village-level entries for a selected cell/sector
   python scripts/precompute_watchlists.py --district Bugesera --sector Gashora --villages
 
@@ -59,6 +63,20 @@ WORLDCOVER_CROPLAND = 40
 HIGH_ALERT_PCT = 15.0
 MODERATE_ALERT_PCT = 5.0
 CELL_SCALE = 10  # app.py _summary_scale: cell/village 10 m
+
+# Eastern maize/beans drought-risk districts agreed with Nshuti
+# (21-23 Dec 2026) for nightly precomputation, so a new clear
+# Sentinel-2 image is not missed until the weekly whole-country run.
+# 95 of 416 sectors. Add districts here only on user/officer request;
+# the whole country stays weekly.
+PRIORITY_DISTRICTS = (
+    "Bugesera", "Kayonza", "Kirehe", "Ngoma",
+    "Gatsibo", "Nyagatare", "Rwamagana",
+)
+
+# Nightly runs must not skip entries just because the weekly run made
+# them <7 days ago; entries older than this are recomputed.
+PRIORITY_MAX_AGE_DAYS = 0.75
 
 VILLAGE_SERVICE_URL = (
     "https://services5.arcgis.com/deNm5epdmeZgcm16/ArcGIS/rest/services/"
@@ -172,6 +190,29 @@ def select_targets(sector_cells: dict[str, list[str]],
     raise SystemExit(
         "No matching district/sector in boundary_index.json for "
         f"district={district!r}, sector={sector!r}.{hint_text}")
+
+
+def select_priority_targets(
+        sector_cells: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """All sectors in PRIORITY_DISTRICTS, canonical names, sorted.
+
+    Fails loudly if a priority district is missing from the boundary
+    index -- a silently shorter nightly run would look like success.
+    """
+    wanted = {_place_key(d) for d in PRIORITY_DISTRICTS}
+    targets = []
+    found = set()
+    for key in sorted(sector_cells):
+        district, sector = key.split("|", 1)
+        if _place_key(district) in wanted:
+            targets.append((district, sector))
+            found.add(_place_key(district))
+    missing = [d for d in PRIORITY_DISTRICTS if _place_key(d) not in found]
+    if missing:
+        raise SystemExit(
+            "Priority district(s) missing from boundary_index.json: "
+            + ", ".join(missing))
+    return targets
 
 
 def resolve_target_inputs(district: str | None, sector: str | None,
@@ -467,6 +508,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--all", action="store_true",
                     help="all 416 sectors (resumable; long-running)")
+    ap.add_argument("--priority-districts", action="store_true",
+                    help="nightly set: all sectors in the seven eastern "
+                         "priority districts (95 of 416 sectors)")
     ap.add_argument("--district", help="only this district")
     ap.add_argument("--sector",
                     help="only this sector (district optional if the "
@@ -476,8 +520,10 @@ def main() -> int:
     ap.add_argument("--start", help="window start YYYY-MM-DD (default: app default)")
     ap.add_argument("--end", help="window end YYYY-MM-DD (default: app default)")
     ap.add_argument("--output", default=str(DEFAULT_OUTPUT))
-    ap.add_argument("--max-age-days", type=float, default=7,
-                    help="skip entries fresher than this (default 7)")
+    ap.add_argument("--max-age-days", type=float, default=None,
+                    help="skip entries fresher than this (default 7; "
+                         "0.75 with --priority-districts so nightly "
+                         "runs actually refresh)")
     ap.add_argument("--force", action="store_true", help="recompute even if fresh")
     ap.add_argument("--limit", type=int, help="stop after N sectors computed")
     ap.add_argument("--project", default=os.environ.get("EE_PROJECT"))
@@ -487,10 +533,14 @@ def main() -> int:
 
     district_input, sector_input = resolve_target_inputs(
         args.district, args.sector)
-    if not (args.all or normalize_place_name(district_input)
+    if args.max_age_days is None:
+        args.max_age_days = (PRIORITY_MAX_AGE_DAYS
+                             if args.priority_districts else 7)
+    if not (args.all or args.priority_districts
+            or normalize_place_name(district_input)
             or normalize_place_name(sector_input)):
-        ap.error("choose --all, --district NAME, --sector NAME, or "
-                 "--district NAME --sector NAME")
+        ap.error("choose --all, --priority-districts, --district NAME, "
+                 "--sector NAME, or --district NAME --sector NAME")
 
     start, end = default_window()
     if args.start:
@@ -503,13 +553,18 @@ def main() -> int:
     cell_geoms = json.loads((ROOT / "rwanda_cells.json").read_text())
     sector_cells: dict[str, list[str]] = index["sector_cells"]
 
-    targets = select_targets(
-        sector_cells,
-        district=district_input,
-        sector=sector_input,
-        all_targets=bool(args.all
-                         and not normalize_place_name(district_input)
-                         and not normalize_place_name(sector_input)))
+    if args.priority_districts and not (
+            normalize_place_name(district_input)
+            or normalize_place_name(sector_input)):
+        targets = select_priority_targets(sector_cells)
+    else:
+        targets = select_targets(
+            sector_cells,
+            district=district_input,
+            sector=sector_input,
+            all_targets=bool(args.all
+                             and not normalize_place_name(district_input)
+                             and not normalize_place_name(sector_input)))
     print(f"{len(targets)} sector(s) targeted", flush=True)
 
     output = Path(args.output)

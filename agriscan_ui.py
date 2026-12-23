@@ -70,6 +70,8 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_clear_pixels": "Amapikiseli agaragara neza (10 m)",
         "parcel_median_z": "Z-score yo hagati",
         "parcel_stressed": "Ibyagaragaye mu kaga",
+        "parcel_coverage": "Igice cyagaragaye neza",
+        "parcel_not_enough": "⚠️ Igice cyagaragaye neza ni gito cyane — nta gisubizo gihamye kuri uyu murima muri iki gihe.",
         "coverage_most": "Umurima wose wagaragaye neza.",
         "coverage_part": "Ibicu byahishe igice cy'umurima — ibisubizo ni iby'igice cyagaragaye.",
         "coverage_much": "Ibicu byahishe umurima cyane — ibisubizo ni ibyo kwitondera.",
@@ -170,6 +172,8 @@ LABELS: dict[str, dict[str, str]] = {
         "parcel_clear_pixels": "Clear pixels (10 m)",
         "parcel_median_z": "Median Z-score",
         "parcel_stressed": "Share stressed",
+        "parcel_coverage": "Share of parcel seen clearly",
+        "parcel_not_enough": "⚠️ Less than half of this parcel was seen clearly — no firm verdict for this parcel in this window.",
         "coverage_most": "Most of the field was seen clearly.",
         "coverage_part": "Clouds hid part of the field — result covers the part seen.",
         "coverage_much": "Clouds hid much of the field — treat the result with caution.",
@@ -276,6 +280,31 @@ def age_phrase(lang: str, median_age_days: float | None) -> str | None:
     if days <= 0:
         return label(lang, "today")
     return f"{days} {label(lang, 'days_ago')}"
+
+
+PARCEL_MIN_CLEAR_COVERAGE_PCT = 50.0
+
+
+def parcel_coverage(clear_pixels: int | None,
+                    area_ha: float | None) -> dict:
+    """Clear-pixel coverage of a selected parcel at 10 m pixels.
+
+    One 10 m pixel covers 100 m2, so 1 ha holds about 100 pixels.
+    Coverage is capped at 100% (edge pixels can make the raw count
+    exceed the area estimate on small/irregular parcels). Below
+    PARCEL_MIN_CLEAR_COVERAGE_PCT the parcel gets no firm verdict:
+    the stressed share would describe only the seen part.
+    """
+    if not area_ha or area_ha <= 0:
+        return {"total_pixels_est": None, "coverage_pct": None,
+                "enough_clear": False}
+    total = max(1, round(area_ha * 100))
+    if clear_pixels is None:
+        return {"total_pixels_est": total, "coverage_pct": None,
+                "enough_clear": False}
+    pct = round(min(100.0, 100.0 * clear_pixels / total), 1)
+    return {"total_pixels_est": total, "coverage_pct": pct,
+            "enough_clear": pct >= PARCEL_MIN_CLEAR_COVERAGE_PCT}
 
 
 def coverage_key(clear_pixels: int | None) -> str:

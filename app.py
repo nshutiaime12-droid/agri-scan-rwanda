@@ -19,7 +19,7 @@ from supabase import create_client, Client
 
 from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PROVINCES, age_phrase, confidence_level,
-    coverage_key, label as _label, precomputed_summary,
+    coverage_key, label as _label, parcel_coverage, precomputed_summary,
     province_of_district,
     verdict_keys,
 )
@@ -492,6 +492,7 @@ def compute_ndvi_anomaly(
     start: date,
     end: date,
     scale: int = 10,
+    cropland_only: bool = True,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
     Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean,
@@ -517,7 +518,16 @@ def compute_ndvi_anomaly(
     # not monotonic district -> sector. Cropland mask only, identical
     # for every ROI; clouds are masked per-pixel via SCL in _add_ndvi.
     crop_mask     = _get_cropland_mask(roi)
-    combined_mask = crop_mask
+    # Area summaries (district/sector/cell/village) keep the WorldCover
+    # cropland mask: stressed share is "of cropland". A selected parcel
+    # is different -- the farmer/officer already told us this polygon is
+    # their field, so requiring WorldCover 2021 to also call every pixel
+    # cropland left uncalculated holes inside real parcels (trees, paths,
+    # bare patches, 2021-map mismatch on small fields showed as empty
+    # basemap). Parcel mode therefore removes only SCL cloud/shadow/snow
+    # (in _add_ndvi) and reports clear coverage honestly; no spatial
+    # interpolation is presented as observed data.
+    combined_mask = crop_mask if cropland_only else ee.Image.constant(1)
 
     s2_both = s2.map(_add_ndvi)
     wet      = _is_wet_season(start, end)
@@ -607,7 +617,8 @@ def compute_ndvi_anomaly(
             reducer=ee.Reducer.sum(), geometry=roi,
             scale=max(scale, 20), maxPixels=1e9, tileScale=4)
         _batched_clear = ee.Dictionary({
-            "age": _age_stats, "crop": _crop_count.get("Map"),
+            "age": _age_stats,
+            "crop": _crop_count.get("Map" if cropland_only else "constant"),
         }).getInfo() or {}
         _age_d = _batched_clear.get("age") or {}
         _seen = _age_d.get("age_days_count")
@@ -1306,11 +1317,47 @@ def parcel_confidence(clear_pixels: int | None) -> str:
     return "🟢 Moderate confidence (still 10 m pixels; check edges/intercropping)"
 
 
+def _parcel_z_key(geom: ee.Geometry, start: date, end: date) -> str:
+    try:
+        geom_key = json.dumps(geom.getInfo(), sort_keys=True)
+    except Exception:
+        geom_key = str(geom)
+    return f"parcel_z|{hash(geom_key)}|{start}|{end}"
+
+
+def get_parcel_z_image(geom: ee.Geometry, start: date, end: date):
+    """Z-score image for ONE selected/drawn parcel, cropland mask off.
+
+    Cached per geometry+dates in session state (EE image objects are
+    not picklable, so no cache_data). Returns (z_image, clear_info);
+    z_image is None when no clear scenes fall in the window. Only SCL
+    cloud/shadow/snow pixels stay empty -- those are genuinely unseen,
+    and compute_parcel_stats reports the coverage instead of filling
+    them with invented values.
+    """
+    key = _parcel_z_key(geom, start, end)
+    hit = st.session_state.get(key)
+    if hit is not None:
+        return hit
+    z_img, _km2, _base, _ndmi, _rain, _n, clear_info = compute_ndvi_anomaly(
+        geom, start, end, scale=10, cropland_only=False)
+    result = (z_img, clear_info)
+    # Keep at most a few parcel images per session.
+    for old in [k for k in list(st.session_state.keys())
+                if str(k).startswith("parcel_z|")][:8]:
+        st.session_state.pop(old, None)
+    st.session_state[key] = result
+    return result
+
+
 def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
     """Parcel-level stress stats at native 10 m scale.
 
-    Returns area_ha, clear_pixels, median_z, mean_z, pct_stressed,
-    confidence. Values are None when no clear cropland pixels fall inside.
+    Returns area_ha, clear_pixels, total_pixels_est, coverage_pct,
+    enough_clear, median_z, mean_z, pct_stressed, confidence. The
+    z_image for a selected parcel must come from parcel mode
+    (cropland_only=False): only cloud/shadow pixels are missing, and
+    coverage_pct says how much of the parcel was actually seen.
     """
     stressed = z_image.lt(SEVERE_STRESS_ZSCORE).rename("stressed")
     combined = z_image.rename("z_score").addBands(stressed)
@@ -1331,9 +1378,14 @@ def compute_parcel_stats(z_image: ee.Image, geom: ee.Geometry) -> dict:
     clear = stats.get("z_score_count")
     clear = int(clear) if clear is not None else None
     stressed_mean = stats.get("stressed_mean")
+    area_ha_r = round(float(area_ha), 3) if area_ha is not None else None
+    cov = parcel_coverage(clear, area_ha_r)
     return {
-        "area_ha": round(float(area_ha), 3) if area_ha is not None else None,
+        "area_ha": area_ha_r,
         "clear_pixels": clear,
+        "total_pixels_est": cov["total_pixels_est"],
+        "coverage_pct": cov["coverage_pct"],
+        "enough_clear": cov["enough_clear"],
         "median_z": stats.get("z_score_median"),
         "mean_z": stats.get("z_score_mean"),
         "pct_stressed": round(float(stressed_mean) * 100, 1) if stressed_mean is not None else None,
@@ -1352,14 +1404,18 @@ def _show_parcel_stats(title: str, stats: dict) -> None:
     c2.metric(_t("parcel_stressed"),
               f"{stats['pct_stressed']}%" if stats["pct_stressed"] is not None else "N/A")
     pct = stats["pct_stressed"]
-    if pct is None:
-        st.info(_t("verdict_no_data") + " " + _t("action_no_data"))
+    if pct is None or not stats.get("enough_clear", True):
+        # Less than half the parcel seen clearly: say so plainly
+        # instead of a confident verdict from the seen part only.
+        st.info(_t("parcel_not_enough") + " " + _t("action_no_data"))
     elif pct > 30:
         st.warning(_t("verdict_moderate") + " " + _t("action_high"))
     elif pct > 10:
         st.info(_t("verdict_moderate") + " " + _t("action_moderate"))
     else:
         st.success(_t("verdict_normal") + " " + _t("action_normal"))
+    if stats.get("coverage_pct") is not None:
+        st.caption(f"{_t('parcel_coverage')}: {stats['coverage_pct']}%")
     st.caption(_t(coverage_key(stats["clear_pixels"])))
     with st.expander(_t("technical"), expanded=False):
         t1, t2 = st.columns(2)
@@ -1367,6 +1423,13 @@ def _show_parcel_stats(title: str, stats: dict) -> None:
                   stats["clear_pixels"] if stats["clear_pixels"] is not None else "N/A")
         t2.metric(_t("parcel_median_z"),
                   f"{round(stats['median_z'], 2)} σ" if stats["median_z"] is not None else "N/A")
+        if stats.get("total_pixels_est") is not None:
+            st.caption(
+                f"Clear {stats['clear_pixels']} of about "
+                f"{stats['total_pixels_est']} pixels in the parcel "
+                f"({stats.get('coverage_pct')}%); only cloud/shadow "
+                "pixels are excluded inside a selected parcel — the "
+                "WorldCover cropland mask is not applied there.")
         st.caption(stats["confidence"])
 
 
@@ -2448,6 +2511,24 @@ def main() -> None:
                         "Draw a plot boundary to scan an area meanwhile.")
         selected_field = st.session_state.get("selected_field")
         if selected_field:
+            # Parcel-mode layer (cropland mask off) once it has been
+            # computed for the stats card below; cache-peek only here
+            # so map rendering never triggers EE computation. This is
+            # what fills the previously empty non-cropland pixels
+            # inside the selected parcel; cloud/shadow stays empty.
+            try:
+                _cached = st.session_state.get(_parcel_z_key(
+                    ee.Geometry(selected_field["geometry"]),
+                    start_date, end_date))
+                if _cached and _cached[0] is not None:
+                    add_ee_layer(
+                        fmap, _cached[0],
+                        {"min": -2.0, "max": 2.0,
+                         "palette": ["d7191c", "fdae61", "ffffbf",
+                                     "abd9e9", "2c7bb6"]},
+                        "Selected parcel (cloud/shadow only removed)")
+            except Exception as exc:
+                logger.warning("Parcel layer error: %s", exc)
             folium.GeoJson(
                 selected_field,
                 name="Selected parcel/field",
@@ -2583,7 +2664,11 @@ def main() -> None:
         if selected_field and ndvi_anomaly is not None:
             try:
                 field_geom = ee.Geometry(selected_field["geometry"])
-                _parcel_stats = compute_parcel_stats(ndvi_anomaly, field_geom)
+                _pz, _pclear = get_parcel_z_image(
+                    field_geom, start_date, end_date)
+                _parcel_stats = compute_parcel_stats(
+                    _pz if _pz is not None else ndvi_anomaly, field_geom)
+                _parcel_stats["clear_info"] = _pclear
                 _props = selected_field.get("properties", {})
                 _parcel_stats["upi"] = _props.get("upi")
                 st.session_state["last_parcel_stats"] = _parcel_stats
@@ -2690,15 +2775,20 @@ def main() -> None:
                     coords    = drawing["geometry"]["coordinates"]
                     farm_geom = ee.Geometry.Polygon(coords) if geom_type == "Polygon" else ee.Geometry.Point(coords).buffer(50)
                     if ndvi_anomaly is not None:
-                        stats = compute_parcel_stats(ndvi_anomaly, farm_geom)
+                        _pz, _pclear = get_parcel_z_image(
+                            farm_geom, start_date, end_date)
+                        stats = compute_parcel_stats(
+                            _pz if _pz is not None else ndvi_anomaly,
+                            farm_geom)
+                        stats["clear_info"] = _pclear
                         st.session_state["last_parcel_stats"] = stats
                         plot_z_val = stats["median_z"]
                         _show_parcel_stats("🎯 Drawn Plot Analytics", stats)
                         if stats["clear_pixels"] is None or stats["clear_pixels"] == 0:
                             st.warning(
-                                "No clear cropland pixels inside the drawn boundary "
-                                "in this date range — widen the dates or check the "
-                                "boundary covers cropland."
+                                "No clear pixels inside the drawn boundary "
+                                "in this date range — widen the dates or "
+                                "check for persistent cloud."
                             )
                     else:
                         st.info("Drawn boundary received, but no stress image is available for this date range.")
