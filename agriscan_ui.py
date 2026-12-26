@@ -735,3 +735,28 @@ def bounded_cache_put(cache: dict, key, value, cap: int = 32,
             if prefix is None or str(k).startswith(prefix)]
     for old in keys[:-cap] if cap > 0 else keys:
         cache.pop(old, None)
+
+
+def area_cache_key(district, sector, cell, village_id, start_str, end_str,
+                   version="v2-latest-clear"):
+    """Cache key for village/area results (summary, rain, total, graph).
+
+    Deliberately contains NO parcel identity: clicking a parcel must
+    reuse the already-computed village/area results for the same
+    location + dates, never trigger a village recalculation (Nshuti,
+    27 Dec 2026: the colour map is already shown, a parcel click
+    should calculate only the parcel). Location or date changes give
+    a different key, so stale results are never mixed across villages
+    or windows.
+    """
+    return (district, sector, cell, village_id, start_str, end_str, version)
+
+
+def roi_cache_key(district, sector, cell, village_id):
+    """Cache key for the ROI geometry of one location.
+
+    build_roi() validates the boundary overlap with an Earth Engine
+    getInfo round-trip; uncached, every rerun (every parcel click)
+    paid it again even though the boundary never changes.
+    """
+    return (district, sector, cell, village_id)

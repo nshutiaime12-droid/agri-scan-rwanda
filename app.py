@@ -22,7 +22,8 @@ from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PARCEL_LATEST_CLEAR_WINDOW_DAYS, PROVINCES,
     age_phrase, confidence_level, coverage_key, label as _label,
     parcel_bounds, parcel_confidence_level, parcel_coverage,
-    bounded_cache_get, bounded_cache_put, latest_clear_unavailable_reason,
+    area_cache_key, bounded_cache_get, bounded_cache_put,
+    latest_clear_unavailable_reason, roi_cache_key,
     parcel_identity,
     parcel_view, precomputed_summary, selected_parcel_view,
     province_of_district,
@@ -369,7 +370,7 @@ def _lookup_geometry(geoms: dict, *names: str):
     return geoms.get("|".join(names))
 
 
-def build_roi(district: str, sector: str, cell: str | None = None,
+def _build_roi_uncached(district: str, sector: str, cell: str | None = None,
               village_id: str | None = None) -> tuple[ee.Geometry, bool]:
     """Return (roi, is_sector_or_cell_mode).
 
@@ -437,6 +438,26 @@ def build_roi(district: str, sector: str, cell: str | None = None,
         return _intersect(geom, f"sector {sector}"), True
 
     return district_geom, False
+
+@st.cache_resource(show_spinner=False)
+def _roi_cache() -> dict:
+    """Process-wide ROI geometry cache (live EE geometry objects)."""
+    return {}
+
+
+def build_roi(district: str, sector: str, cell: str | None = None,
+              village_id: str | None = None) -> tuple[ee.Geometry, bool]:
+    """Cached build_roi: boundary validation (one EE getInfo) runs once
+    per location per process, not on every rerun / parcel click.
+    Errors are not cached, so a fixed boundary is picked up."""
+    key = roi_cache_key(district, sector, cell, village_id)
+    hit = bounded_cache_get(_roi_cache(), key)
+    if hit is not None:
+        return hit
+    result = _build_roi_uncached(district, sector, cell, village_id)
+    bounded_cache_put(_roi_cache(), key, result, cap=32)
+    return result
+
 
 def _is_wet_season(start: date, end: date) -> bool:
     """Wet if the majority of days in [start, end] fall in wet months.
@@ -521,6 +542,7 @@ def compute_ndvi_anomaly(
     latest_clear_window_days: int = LATEST_CLEAR_WINDOW_DAYS,
     latest_clear_before_start: bool = False,
     summary_stats: bool = True,
+    bounds_roi: ee.Geometry | None = None,
 ) -> tuple[ee.Image | None, float, float, float, float, int]:
     """
     Returns: (z_score_image, stress_km2, baseline_ndvi, ndmi_mean,
@@ -534,9 +556,18 @@ def compute_ndvi_anomaly(
     NDMI (vegetation water content) is computed alongside NDVI for multi-indicator evidence.
     n_images = number of cloud-free Sentinel-2 images used — drives confidence score.
     """
+    # Parcel mode passes bounds_roi = the village/area geometry: the
+    # scene collection graph is then IDENTICAL for every parcel in
+    # that village, so Earth Engine tile caching is shared across
+    # parcel clicks instead of each parcel's filterBounds(parcel)
+    # making a unique graph that recomputes the 2019-2024 baseline
+    # from scratch. Every reduction/clip below still uses roi (the
+    # parcel), so only parcel pixels are ever calculated; scenes
+    # intersecting the village are a superset and per-pixel medians
+    # inside the parcel are unchanged.
     s2 = (
         ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
-        .filterBounds(roi)
+        .filterBounds(bounds_roi if bounds_roi is not None else roi)
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", MAX_CLOUD_PCT))
     )
 
@@ -727,7 +758,8 @@ def _summary_cache() -> dict:
 def peek_anomaly_summary(district, sector, cell, village_id, start_str, end_str,
                          version="v2-latest-clear"):
     """Cached summary or None, WITHOUT computing (map-first render)."""
-    key = (district, sector, cell, village_id, start_str, end_str, version)
+    key = area_cache_key(district, sector, cell, village_id,
+                         start_str, end_str, version)
     hit = _summary_cache().get(key)
     return hit[1] if hit and time.time() - hit[0] < 21600 else None
 
@@ -746,7 +778,8 @@ def get_anomaly_summary(
     dates, so no stale mixing across villages or windows. Entries
     expire after 6 hours (new Sentinel-2 scenes arrive ~5-daily).
     """
-    key = (district, sector, cell, village_id, start_str, end_str, version)
+    key = area_cache_key(district, sector, cell, village_id,
+                         start_str, end_str, version)
     cache = _summary_cache()
     hit = cache.get(key)
     if hit and time.time() - hit[0] < 21600:
@@ -1406,7 +1439,8 @@ def _parcel_cache() -> dict:
 
 
 def get_parcel_z_image(geom: ee.Geometry, start: date, end: date,
-                       identity: str):
+                       identity: str,
+                       bounds_geom: ee.Geometry | None = None):
     """Z-score image for ONE selected/drawn parcel, cropland mask off.
 
     Cached per parcel identity+dates in session state (EE image objects
@@ -1425,7 +1459,8 @@ def get_parcel_z_image(geom: ee.Geometry, start: date, end: date,
     z_img, _km2, _base, _ndmi, _rain, _n, clear_info = compute_ndvi_anomaly(
         geom, start, end, scale=10, cropland_only=False,
         latest_clear_window_days=PARCEL_LATEST_CLEAR_WINDOW_DAYS,
-        latest_clear_before_start=True, summary_stats=False)
+        latest_clear_before_start=True, summary_stats=False,
+        bounds_roi=bounds_geom)
     result = (z_img, clear_info)
     # Process-wide (cache_resource), not session state: a websocket
     # reconnect / new session must not throw away scanned parcels.
@@ -2738,6 +2773,33 @@ def main() -> None:
         # tab) -- the main "feels slow" cost. Clicks/drawings still
         # rerun; the map may then recentre on the selected place.
 
+        # Parcel-only calculation FIRST (Nshuti, 27 Dec 2026): the
+        # village colour map is already shown, so clicking a parcel
+        # must calculate only that parcel, not wait behind the whole
+        # village/area block below. Area results are cached by
+        # location+dates (area_cache_key, no parcel identity), so on
+        # a parcel click they are reused, not recomputed; and if the
+        # parcel itself was scanned before, both parcel caches hit
+        # and this block makes no Earth Engine round-trips at all.
+        # The card itself is rendered further down, after the verdict.
+        _parcel_result = None
+        if selected_field:
+            try:
+                _pgeom = ee.Geometry(selected_field["geometry"])
+                _pid0 = parcel_identity(selected_field)
+                with st.spinner(_t("parcel_scanning")):
+                    _pz0, _pclear0 = get_parcel_z_image(
+                        _pgeom, start_date, end_date, _pid0,
+                        bounds_geom=roi)
+                    _pstats0 = (get_parcel_stats(
+                        _pid0, _pz0, _pgeom, _pclear0,
+                        start_date, end_date)
+                        if _pz0 is not None else None)
+                _parcel_result = (_pz0, _pclear0, _pstats0)
+            except Exception as exc:
+                logger.warning("Parcel-first compute failed: %s", exc)
+                _parcel_result = None
+
         _t0 = time.perf_counter()
         with st.spinner("Computing geospatial indicators..."):
             # Cached summary: identical location+dates reuse baseline/stats
@@ -2838,12 +2900,22 @@ def main() -> None:
             try:
                 field_geom = ee.Geometry(selected_field["geometry"])
                 _pid = parcel_identity(selected_field)
-                with st.spinner(_t("parcel_scanning")):
-                    _pz, _pclear = get_parcel_z_image(
-                        field_geom, start_date, end_date, _pid)
-                    _parcel_stats = get_parcel_stats(
-                        _pid, _pz if _pz is not None else ndvi_anomaly,
-                        field_geom, _pclear, start_date, end_date)
+                if _parcel_result is not None:
+                    # Already calculated parcel-only above; rendering
+                    # the card must not calculate anything again.
+                    _pz, _pclear, _parcel_stats = _parcel_result
+                    if _parcel_stats is None:
+                        _parcel_stats = get_parcel_stats(
+                            _pid, ndvi_anomaly, field_geom, _pclear,
+                            start_date, end_date)
+                else:
+                    with st.spinner(_t("parcel_scanning")):
+                        _pz, _pclear = get_parcel_z_image(
+                            field_geom, start_date, end_date, _pid,
+                            bounds_geom=roi)
+                        _parcel_stats = get_parcel_stats(
+                            _pid, _pz if _pz is not None else ndvi_anomaly,
+                            field_geom, _pclear, start_date, end_date)
                 _parcel_stats["clear_info"] = _pclear
                 _props = selected_field.get("properties", {})
                 _parcel_stats["upi"] = _props.get("upi")
@@ -2956,7 +3028,8 @@ def main() -> None:
                         _did = _geometry_identity(drawing["geometry"])
                         with st.spinner(_t("parcel_scanning")):
                             _pz, _pclear = get_parcel_z_image(
-                                farm_geom, start_date, end_date, _did)
+                                farm_geom, start_date, end_date, _did,
+                                bounds_geom=roi)
                             stats = get_parcel_stats(
                                 _did,
                                 _pz if _pz is not None else ndvi_anomaly,

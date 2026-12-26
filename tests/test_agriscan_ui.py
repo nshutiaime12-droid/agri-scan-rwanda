@@ -234,3 +234,34 @@ class LatestClearUnavailableTests(unittest.TestCase):
             text = UI.LABELS[lang]["latest_clear_unavailable"]
             self.assertNotIn("obs_ms", text)
             self.assertNotIn("Earth Engine", text)
+
+
+class AreaCacheKeyTests(unittest.TestCase):
+    """Parcel click must reuse village/area results: the area cache
+    key has no parcel identity, so selecting/reselecting parcels in
+    the same village+dates hits the same cached summary."""
+
+    def test_same_location_dates_same_key(self):
+        a = UI.area_cache_key("Bugesera", "Gashora", "Kagomasi", "v1",
+                              "2026-10-01", "2026-12-20")
+        b = UI.area_cache_key("Bugesera", "Gashora", "Kagomasi", "v1",
+                              "2026-10-01", "2026-12-20")
+        self.assertEqual(a, b)
+
+    def test_location_or_date_change_changes_key(self):
+        base = UI.area_cache_key("Bugesera", "Gashora", "Kagomasi", "v1",
+                                 "2026-10-01", "2026-12-20")
+        self.assertNotEqual(base, UI.area_cache_key(
+            "Bugesera", "Gashora", "Kagomasi", "v2",
+            "2026-10-01", "2026-12-20"))
+        self.assertNotEqual(base, UI.area_cache_key(
+            "Bugesera", "Gashora", "Kagomasi", "v1",
+            "2026-10-01", "2026-12-21"))
+
+    def test_roi_key_stable_per_location(self):
+        self.assertEqual(
+            UI.roi_cache_key("Bugesera", "Gashora", "Kagomasi", "v1"),
+            UI.roi_cache_key("Bugesera", "Gashora", "Kagomasi", "v1"))
+        self.assertNotEqual(
+            UI.roi_cache_key("Bugesera", "Gashora", "Kagomasi", "v1"),
+            UI.roi_cache_key("Bugesera", "Gashora", "Kagomasi", "v2"))
