@@ -197,3 +197,51 @@ class ParcelViewTests(unittest.TestCase):
     def test_scanning_label_both_languages(self):
         self.assertIn("parcel_scanning", LABELS["rw"])
         self.assertIn("parcel_scanning", LABELS["en"])
+
+
+class SelectedParcelViewTest(unittest.TestCase):
+    """Regression: one-shot pending view was consumed before an extra
+    rerun/remount, so clicking a parcel did not zoom (27 Dec 2026)."""
+
+    def test_view_returned_on_every_render_not_consumed(self):
+        from agriscan_ui import selected_parcel_view
+        stored = ("parcel:1/2/3", [-2.1, 30.1], 18)
+        for _ in range(3):  # repeated renders / extra reruns
+            self.assertEqual(
+                selected_parcel_view(stored, "parcel:1/2/3"),
+                ([-2.1, 30.1], 18))
+
+    def test_other_parcel_and_no_selection_get_no_view(self):
+        from agriscan_ui import selected_parcel_view
+        stored = ("parcel:1/2/3", [-2.1, 30.1], 18)
+        self.assertIsNone(selected_parcel_view(stored, "parcel:9/9/9"))
+        self.assertIsNone(selected_parcel_view(stored, None))
+        self.assertIsNone(selected_parcel_view(None, "parcel:1/2/3"))
+
+
+class BoundedCacheTest(unittest.TestCase):
+    """Regression: reselecting a scanned parcel recomputed (~1 min)."""
+
+    def test_hit_refreshes_recency_and_survives_eviction(self):
+        from agriscan_ui import bounded_cache_get, bounded_cache_put
+        cache = {}
+        for i in range(32):
+            bounded_cache_put(cache, f"parcel_stats|p{i}", {"i": i},
+                              cap=32, prefix="parcel_stats|")
+        # Reselect p0: hit, no recompute, becomes most-recent.
+        self.assertEqual(
+            bounded_cache_get(cache, "parcel_stats|p0"), {"i": 0})
+        bounded_cache_put(cache, "parcel_stats|new", {"i": 99},
+                          cap=32, prefix="parcel_stats|")
+        self.assertIn("parcel_stats|p0", cache)       # protected
+        self.assertNotIn("parcel_stats|p1", cache)    # oldest evicted
+
+    def test_prefix_families_do_not_evict_each_other(self):
+        from agriscan_ui import bounded_cache_put
+        cache = {}
+        for i in range(5):
+            bounded_cache_put(cache, f"parcel_z30|p{i}", i, cap=3,
+                              prefix="parcel_z30|")
+            bounded_cache_put(cache, f"parcel_stats|p{i}", i, cap=3,
+                              prefix="parcel_stats|")
+        self.assertEqual(len(cache), 6)

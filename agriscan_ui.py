@@ -666,3 +666,53 @@ def precomputed_summary(entries: dict, district: str, sector: str,
         "coverage": coverage,
         "scope": scope,
     }
+
+
+def selected_parcel_view(stored, identity):
+    """(center, zoom) to pass to st_folium for the selected parcel.
+
+    `stored` is (identity, center, zoom) saved at selection time.
+    The view is returned on EVERY render while that parcel stays
+    selected, not consumed one-shot: a one-shot pending view was
+    lost when an extra rerun (NDVI-layer redraw) or a component
+    remount happened after it was popped, leaving the map at village
+    level (Nshuti retest, 27 Dec 2026). Passing the same center/zoom
+    repeatedly does not fight panning: streamlit-folium only calls
+    setView when the center/zoom props CHANGE versus the last props
+    it received, so after the user pans, an unchanged prop is a
+    no-op. Selecting a different parcel changes the props and frames
+    it; reselecting the first changes them back and reframes it.
+    """
+    if not stored or not identity:
+        return None
+    stored_identity, center, zoom = stored
+    if stored_identity != identity:
+        return None
+    return (center, zoom)
+
+
+def bounded_cache_get(cache: dict, key):
+    """Cache lookup that refreshes recency (move-to-end)."""
+    if key not in cache:
+        return None
+    value = cache.pop(key)
+    cache[key] = value
+    return value
+
+
+def bounded_cache_put(cache: dict, key, value, cap: int = 32,
+                      prefix: str | None = None) -> None:
+    """Insert and evict oldest entries beyond `cap`.
+
+    With `prefix`, only keys starting with it count toward the cap
+    (one shared dict can hold several cache families). Eviction is
+    oldest-first by insertion/recency order; a cache hit via
+    bounded_cache_get makes an entry most-recent, so reselecting a
+    parcel protects it from eviction instead of recomputing.
+    """
+    cache.pop(key, None)
+    cache[key] = value
+    keys = [k for k in cache
+            if prefix is None or str(k).startswith(prefix)]
+    for old in keys[:-cap] if cap > 0 else keys:
+        cache.pop(old, None)
