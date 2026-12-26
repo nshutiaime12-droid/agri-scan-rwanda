@@ -1,0 +1,160 @@
+name: Precompute watchlists
+
+# Precomputes watchlists into
+# precomputed_watchlists.json so the Streamlit officer screen loads
+# instantly instead of paying Earth Engine cold computation per cell.
+#
+# REQUIRED repository secrets (Settings -> Secrets and variables ->
+# Actions -> New repository secret). Until BOTH are added this workflow
+# cannot compute anything and will fail at the precompute step:
+#   EE_SERVICE_ACCOUNT_JSON  - full Earth Engine service-account JSON key
+#   EE_PROJECT               - Google Earth Engine project id
+# Never commit the key itself; it is read only from secrets.
+#
+# The script is resumable: fresh (<=7 day) entries are skipped and the
+# JSON is rewritten after every sector, and the commit step runs even if
+# the job times out, so partial progress is kept and the next run
+# continues where the last stopped.
+
+on:
+  workflow_dispatch:
+    inputs:
+      district:
+        description: "Only this district (blank = all 416 sectors)"
+        required: false
+        type: string
+      sector:
+        description: "Only this sector (needs district)"
+        required: false
+        type: string
+      villages:
+        description: "Also precompute village entries for selected cells"
+        required: false
+        type: boolean
+        default: false
+      priority_districts:
+        description: "Nightly set: seven eastern priority districts only (95 sectors)"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly whole country, Monday 03:00 UTC.
+    - cron: "0 3 * * 1"
+    # Nightly priority districts, 01:00 UTC (03:00 Rwanda time):
+    # Bugesera, Kayonza, Kirehe, Ngoma, Gatsibo, Nyagatare, Rwamagana.
+    - cron: "0 1 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: precompute-watchlists
+  cancel-in-progress: false
+
+jobs:
+  precompute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the commit step can rebase onto latest main
+          # if main advanced during a long precompute run.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Earth Engine client
+        run: pip install "earthengine-api>=0.1.400,<1.0"
+
+      - name: Precompute watchlists
+        env:
+          EE_SERVICE_ACCOUNT_JSON: ${{ secrets.EE_SERVICE_ACCOUNT_JSON }}
+          EE_PROJECT: ${{ secrets.EE_PROJECT }}
+          INPUT_DISTRICT: ${{ inputs.district }}
+          INPUT_SECTOR: ${{ inputs.sector }}
+          INPUT_VILLAGES: ${{ inputs.villages }}
+          INPUT_PRIORITY: ${{ inputs.priority_districts }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [ -z "$EE_SERVICE_ACCOUNT_JSON" ] || [ -z "$EE_PROJECT" ]; then
+            echo "::error::Missing EE_SERVICE_ACCOUNT_JSON / EE_PROJECT repository secrets. Add them in Settings -> Secrets and variables -> Actions. Nothing was computed."
+            exit 1
+          fi
+          args=()
+          if [ "$EVENT_SCHEDULE" = "0 1 * * *" ] || [ "$INPUT_PRIORITY" = "true" ]; then
+            # Nightly schedule (or manual priority run): seven eastern
+            # priority districts, refreshed even if the weekly run
+            # touched them recently (script default max-age 0.75 days).
+            args+=(--priority-districts)
+          elif [ -n "$INPUT_DISTRICT" ]; then
+            args+=(--district "$INPUT_DISTRICT")
+            if [ -n "$INPUT_SECTOR" ]; then
+              args+=(--sector "$INPUT_SECTOR")
+            fi
+          else
+            args+=(--all)
+          fi
+          if [ "$INPUT_VILLAGES" = "true" ]; then
+            args+=(--villages)
+          fi
+          python scripts/precompute_watchlists.py "${args[@]}"
+
+      # Back up the computed file before trying to commit it, so a push
+      # failure can never again discard hours of computation. Runs even
+      # if precompute failed/timed out partway (partial progress).
+      - name: Back up computed watchlists (artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: precomputed-watchlists-${{ github.run_id }}-${{ github.run_attempt }}
+          path: precomputed_watchlists.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Commit updated watchlists (keeps partial progress)
+        if: always()
+        run: |
+          if [ ! -f precomputed_watchlists.json ]; then
+            echo "No precomputed_watchlists.json produced; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add precomputed_watchlists.json
+          if git diff --cached --quiet; then
+            echo "Watchlists unchanged; nothing to commit."
+          else
+            git commit -m "chore: update precomputed watchlists"
+            # main may have advanced during the (possibly hours-long)
+            # precompute, so a bare push can be rejected as
+            # non-fast-forward. Fetch, rebase onto latest main, and
+            # retry the push a bounded number of times. The computed
+            # file is already saved as a run artifact above, so failing
+            # here no longer loses the computation.
+            pushed=false
+            for attempt in 1 2 3; do
+              echo "Push attempt $attempt/3: fetching latest main and rebasing..."
+              git fetch origin main
+              if ! git rebase origin/main; then
+                git rebase --abort || true
+                echo "::error::Rebase onto origin/main conflicted. Computed watchlists are saved in this run's artifact; resolve manually from there."
+                exit 1
+              fi
+              if git push origin HEAD:main; then
+                pushed=true
+                break
+              fi
+              echo "Push attempt $attempt failed."
+              if [ "$attempt" -lt 3 ]; then
+                sleep 10
+              fi
+            done
+            if [ "$pushed" != "true" ]; then
+              echo "::error::Could not push updated watchlists after 3 attempts. Computed watchlists are saved in this run's artifact."
+              exit 1
+            fi
+          fi
