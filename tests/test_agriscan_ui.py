@@ -208,3 +208,29 @@ class PrecomputedSummaryTests(unittest.TestCase):
             self.ENTRIES, "Bugesera", "Gashora", now=stale))
         self.assertIsNone(UI.precomputed_summary(
             {}, "Bugesera", "Gashora", now=self._now()))
+
+
+class LatestClearUnavailableTests(unittest.TestCase):
+    """Empty trailing window mosaics to a no-band image; obs_ms select
+    threw live (27 Dec). Guard must classify it before any select."""
+
+    def test_empty_recent_collection(self):
+        self.assertEqual(
+            UI.latest_clear_unavailable_reason(0), "no_recent_scenes")
+        self.assertEqual(
+            UI.latest_clear_unavailable_reason(None), "no_recent_scenes")
+
+    def test_scenes_but_no_clear_pixels(self):
+        self.assertEqual(
+            UI.latest_clear_unavailable_reason(3, 0), "no_clear_pixels")
+        self.assertEqual(
+            UI.latest_clear_unavailable_reason(3, None), None)
+
+    def test_scenes_with_clear_pixels_runs(self):
+        self.assertIsNone(UI.latest_clear_unavailable_reason(3, 120))
+
+    def test_friendly_label_exists_both_languages(self):
+        for lang in ("rw", "en"):
+            text = UI.LABELS[lang]["latest_clear_unavailable"]
+            self.assertNotIn("obs_ms", text)
+            self.assertNotIn("Earth Engine", text)

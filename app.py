@@ -22,7 +22,8 @@ from agriscan_ui import (
     LATEST_CLEAR_WINDOW_DAYS, PARCEL_LATEST_CLEAR_WINDOW_DAYS, PROVINCES,
     age_phrase, confidence_level, coverage_key, label as _label,
     parcel_bounds, parcel_confidence_level, parcel_coverage,
-    bounded_cache_get, bounded_cache_put, parcel_identity,
+    bounded_cache_get, bounded_cache_put, latest_clear_unavailable_reason,
+    parcel_identity,
     parcel_view, precomputed_summary, selected_parcel_view,
     province_of_district,
     verdict_keys,
@@ -507,6 +508,10 @@ def _summary_scale(sector: str, cell: str | None,
     return 30
 
 
+class _LatestClearUnavailable(Exception):
+    """Latest-clear fill skipped cleanly; seasonal result stands."""
+
+
 def compute_ndvi_anomaly(
     roi: ee.Geometry,
     start: date,
@@ -623,8 +628,16 @@ def compute_ndvi_anomaly(
             return (img.select(["NDVI", "NDMI"]).addBands(obs)
                     .updateMask(combined_mask))
 
-        # No size().getInfo() round-trip: an empty recent collection
-        # fails the batched stats below and is caught, seasonal stands.
+        # Empty trailing window => mosaic() has NO bands and
+        # select("obs_ms") throws (seen live 27 Dec). Scenes may exist
+        # in the selected range but none in the last 20/30 days, so
+        # check explicitly and fall back cleanly to the seasonal
+        # composite with a friendly notice, not a raw EE error.
+        _n_recent = _recent.size().getInfo()
+        if latest_clear_unavailable_reason(_n_recent):
+            clear_info = {"unavailable": "no_recent_scenes",
+                          "window_days": latest_clear_window_days}
+            raise _LatestClearUnavailable
         _mosaic = _recent.map(_prep).sort("system:time_start").mosaic()
         _end_ms = int(datetime(end.year, end.month, end.day,
                                tzinfo=timezone.utc).timestamp() * 1000)
@@ -651,6 +664,10 @@ def compute_ndvi_anomaly(
         _age_d = _batched_clear.get("age") or {}
         _seen = _age_d.get("age_days_count")
         _crop = _batched_clear.get("crop")
+        if latest_clear_unavailable_reason(_n_recent, _seen):
+            clear_info = {"unavailable": "no_clear_pixels",
+                          "window_days": latest_clear_window_days}
+            raise _LatestClearUnavailable
         # Stats succeeded, so the mosaic graph is valid: now fill.
         z_score = z_score.unmask(_z_latest)
         clear_info = {
@@ -660,8 +677,11 @@ def compute_ndvi_anomaly(
             "coverage_pct": (round(100.0 * _seen / _crop, 1)
                              if _seen is not None and _crop else None),
         }
-    except Exception as exc:  # seasonal summary still valid
-        clear_info = {"error": str(exc)}
+    except _LatestClearUnavailable:
+        pass  # clear_info already set; seasonal composite stands
+    except Exception:  # seasonal summary still valid; never show raw EE errors
+        clear_info = {"unavailable": "error",
+                      "window_days": latest_clear_window_days}
 
     if not summary_stats:
         # Parcel mode needs only the z image + clear_info. The three
@@ -2798,10 +2818,8 @@ def main() -> None:
                       for c in _chips)
             + "</div>",
             unsafe_allow_html=True)
-        if _ci.get("error"):
-            st.caption(
-                "Latest-clear cloud-gap fill unavailable this run "
-                f"({_ci['error']}); seasonal composite shown as before.")
+        if _ci.get("unavailable") or _ci.get("error"):
+            st.caption(_t("latest_clear_unavailable"))
         elif _ci:
             st.caption(
                 f"Cloud gaps: pixels the seasonal composite could not see "

@@ -55,6 +55,7 @@ LABELS: dict[str, dict[str, str]] = {
         "days_ago": "iminsi ishize",
         "today": "uyu munsi",
         "clear_coverage": "byagaragaye neza mu minsi 20 ishize",
+        "latest_clear_unavailable": "Nta foto iheruka igaragara neza muri iki gihe — ibisubizo ni iby'igihe cyose cyatoranyijwe. (No recent clear view; seasonal result shown.)",
         "technical": "🔬 Amakuru arambuye (technical details — ku bashaka)",
         "selected_area": "Aho wahisemo",
         "season": "Igihe cy'ihinga",
@@ -163,6 +164,7 @@ LABELS: dict[str, dict[str, str]] = {
         "days_ago": "days ago",
         "today": "today",
         "clear_coverage": "seen clearly in the last 20 days",
+        "latest_clear_unavailable": "No recent clear satellite view in this window — the seasonal result is shown instead.",
         "technical": "🔬 Technical details (for those who want them)",
         "selected_area": "Selected Area",
         "season": "Season",
@@ -264,6 +266,23 @@ def verdict_keys(stress_pct: float, n_images: int,
     if stress_pct > moderate:
         return "verdict_moderate", "action_moderate", "#d4a017"
     return "verdict_normal", "action_normal", "#1e8449"
+
+
+def latest_clear_unavailable_reason(n_recent, seen_count=None):
+    """Why latest-clear fill cannot run, or None if it can.
+
+    An empty trailing-window collection mosaics to an image with no
+    bands, so selecting obs_ms throws in Earth Engine. Scenes can exist
+    in the selected range yet none in the trailing 20/30-day window
+    (e.g. a long or old range), so this must be checked explicitly.
+    seen_count=0 means scenes existed but every pixel was cloud/shadow
+    masked: also no fill, seasonal composite stands.
+    """
+    if not n_recent:
+        return "no_recent_scenes"
+    if seen_count is not None and not seen_count:
+        return "no_clear_pixels"
+    return None
 
 
 def confidence_level(n_images: int,
