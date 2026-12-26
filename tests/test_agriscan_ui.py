@@ -265,3 +265,78 @@ class AreaCacheKeyTests(unittest.TestCase):
         self.assertNotEqual(
             UI.roi_cache_key("Bugesera", "Gashora", "Kagomasi", "v1"),
             UI.roi_cache_key("Bugesera", "Gashora", "Kagomasi", "v2"))
+
+
+class ParcelZoomTests(unittest.TestCase):
+    """Stronger zoom (Nshuti, 27 Dec): parcel fills the frame,
+    about one level tighter than the old 15-18 ladder, capped."""
+
+    def test_tiny_parcel_caps_at_19(self):
+        self.assertEqual(UI.parcel_zoom(0.0004), 19)   # ~45 m min span
+        self.assertEqual(UI.parcel_zoom(0), 19)
+        self.assertEqual(UI.parcel_zoom(None), 19)
+
+    def test_typical_parcel_one_level_tighter_than_old_ladder(self):
+        # Old ladder: 0.0008->18, 0.0016->17, 0.0032->16, 0.0064->15.
+        self.assertEqual(UI.parcel_zoom(0.0008), 19)
+        self.assertEqual(UI.parcel_zoom(0.0016), 18)
+        self.assertEqual(UI.parcel_zoom(0.0032), 17)
+        self.assertEqual(UI.parcel_zoom(0.0064), 16)
+
+    def test_huge_parcel_floors_at_15_not_cropped(self):
+        self.assertEqual(UI.parcel_zoom(0.05), 15)
+        self.assertEqual(UI.parcel_zoom(1.0), 15)
+
+    def test_zoom_monotonic_in_span(self):
+        spans = [0.0004, 0.001, 0.002, 0.004, 0.008, 0.02]
+        zooms = [UI.parcel_zoom(s) for s in spans]
+        self.assertEqual(zooms, sorted(zooms, reverse=True))
+
+    def test_parcel_view_uses_stronger_zoom(self):
+        feature = {"geometry": {"type": "Polygon", "coordinates": [[
+            [30.0, -2.0], [30.0016, -2.0], [30.0016, -1.9984],
+            [30.0, -1.9984], [30.0, -2.0]]]}, "properties": {}}
+        center, zoom = UI.parcel_view(feature)
+        self.assertEqual(zoom, 18)
+        self.assertAlmostEqual(center[0], -1.9992)
+        self.assertAlmostEqual(center[1], 30.0008)
+
+
+class ParcelFocusStyleTests(unittest.TestCase):
+    """Focus mode: selected parcel full colour + red border,
+    neighbours and village layers fade, clear restores."""
+
+    def test_no_focus_original_outline(self):
+        style = UI.parcel_outline_style(False, focus_active=False)
+        self.assertEqual(style["color"], "#111111")
+        self.assertEqual(style["weight"], 2)
+        self.assertEqual(style["fillOpacity"], 0)
+        self.assertNotIn("opacity", style)
+
+    def test_focus_neighbours_fade_but_stay_visible(self):
+        style = UI.parcel_outline_style(False, focus_active=True)
+        self.assertLess(style["opacity"], 1.0)
+        self.assertGreater(style["opacity"], 0)
+        self.assertEqual(style["weight"], 1)
+        # Faint fill keeps the neighbour visible/clickable-looking.
+        self.assertGreater(style["fillOpacity"], 0)
+        self.assertLess(style["fillOpacity"], 0.2)
+
+    def test_focus_dashed_backup_keeps_dash(self):
+        self.assertEqual(
+            UI.parcel_outline_style(False, True, dashed=True)["dashArray"],
+            "4")
+        self.assertEqual(
+            UI.parcel_outline_style(False, False, dashed=True)["dashArray"],
+            "4")
+
+    def test_area_layers_dim_only_in_focus(self):
+        self.assertEqual(UI.area_layer_opacity(False), 1.0)
+        self.assertLess(UI.area_layer_opacity(True), 0.5)
+        self.assertGreater(UI.area_layer_opacity(True), 0)
+
+    def test_selected_red_border_near_transparent_fill(self):
+        style = UI.selected_parcel_style()
+        self.assertEqual(style["color"], "#ff0000")
+        self.assertGreaterEqual(style["weight"], 3)
+        self.assertLessEqual(style["fillOpacity"], 0.05)

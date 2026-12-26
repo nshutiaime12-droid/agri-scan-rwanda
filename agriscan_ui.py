@@ -8,6 +8,8 @@ native-speaker check before merge; uncertain phrases keep the English
 alongside so nothing is confidently wrong.
 """
 
+import math
+
 LABELS: dict[str, dict[str, str]] = {
     "rw": {
         "title": "🌾 Agri-Scan Rwanda — Uko imyaka imeze",
@@ -377,25 +379,88 @@ def parcel_identity(feature: dict) -> str:
     return "parcel:bounds:" + ",".join(str(v) for v in flat)
 
 
+PARCEL_ZOOM_MIN = 15
+PARCEL_ZOOM_MAX = 19
+
+
+def parcel_zoom(span_deg: float) -> int:
+    """Zoom framing a parcel of `span_deg` degrees, filling the map.
+
+    Nshuti, 27 Dec 2026: zoom more fully to the selected parcel.
+    Sized so the parcel span is roughly 60% of the visible width on
+    a typical ~700 px map (visible width = 360/2^zoom * 700/256
+    degrees), i.e. about one level tighter than the old 15-18
+    ladder. Capped 15-19: 19 is the OSM basemap maximum and keeps
+    a 10 m Sentinel-2 pixel from becoming misleadingly huge on a
+    tiny parcel; the 15 floor keeps a very large parcel framed
+    instead of cropped.
+    """
+    if not span_deg or span_deg <= 0:
+        return PARCEL_ZOOM_MAX
+    zoom = math.floor(math.log2(590.0 / span_deg))
+    return max(PARCEL_ZOOM_MIN, min(PARCEL_ZOOM_MAX, zoom))
+
+
 def parcel_view(feature: dict) -> tuple[list, int] | None:
     """(center, zoom) framing a parcel, for st_folium center/zoom.
 
-    Zoom from the parcel's span: ~45 m minimum span (parcel_bounds)
-    frames at 18; each doubling of span drops one zoom level. Capped
-    15-18 so a large parcel still fills the map and a tiny one is not
-    zoomed past the basemap's useful detail. None without coordinates.
+    Zoom from the parcel's span via parcel_zoom (15-19, parcel
+    fills most of the frame). None without coordinates.
     """
     bounds = parcel_bounds(feature)
     if bounds is None:
         return None
     (south, west), (north, east) = bounds
     span = max(north - south, east - west)
-    zoom = 18
-    threshold = 0.0008
-    while span > threshold and zoom > 15:
-        zoom -= 1
-        threshold *= 2
-    return ([(south + north) / 2, (west + east) / 2], zoom)
+    return ([(south + north) / 2, (west + east) / 2],
+            parcel_zoom(span))
+
+
+# Parcel focus mode (Nshuti, 27 Dec 2026, Umujyanama-style): when a
+# parcel is selected, only that parcel shows in full colour; the
+# village/area layers and neighbouring parcels fade back, so the
+# visual matches the truth -- the result is for the selected parcel
+# only, the village was already computed and is not recalculated.
+# Clearing the selection restores full village colours. Styles only:
+# no calculation changes, neighbours stay clickable (clicks are
+# resolved by coordinates, not by feature fill).
+FOCUS_AREA_LAYER_OPACITY = 0.35
+
+
+def area_layer_opacity(focus_active: bool) -> float:
+    """Opacity for village/area EE layers (NDVI/rain/SOC)."""
+    return FOCUS_AREA_LAYER_OPACITY if focus_active else 1.0
+
+
+def parcel_outline_style(is_selected: bool, focus_active: bool,
+                         dashed: bool = False) -> dict:
+    """Folium style for one parcel/field outline.
+
+    No focus: the original black outline. Focus: neighbours fade
+    to a thin grey outline with a faint fill (still visible and
+    clickable, cheaper to redraw); the selected parcel itself is
+    drawn separately with selected_parcel_style, so a selected
+    feature in the parcel layer also fades here and never doubles
+    the red border.
+    """
+    style = {"color": "#111111", "weight": 2,
+             "fillColor": "#111111", "fillOpacity": 0}
+    if dashed:
+        style["dashArray"] = "4"
+    if focus_active:
+        style = {"color": "#666666", "weight": 1, "opacity": 0.35,
+                 "fillColor": "#888888", "fillOpacity": 0.08}
+        if dashed:
+            style["dashArray"] = "4"
+    return style
+
+
+def selected_parcel_style() -> dict:
+    """Selected parcel: clear red border (Nshuti likes it, keep),
+    near-transparent fill so the parcel's own colours show through
+    at full strength instead of being washed pink."""
+    return {"color": "#ff0000", "weight": 4,
+            "fillColor": "#ff0000", "fillOpacity": 0.05}
 
 
 def parcel_coverage(clear_pixels: int | None,

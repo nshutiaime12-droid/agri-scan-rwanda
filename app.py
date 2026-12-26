@@ -24,8 +24,9 @@ from agriscan_ui import (
     parcel_bounds, parcel_confidence_level, parcel_coverage,
     area_cache_key, bounded_cache_get, bounded_cache_put,
     latest_clear_unavailable_reason, roi_cache_key,
-    parcel_identity,
-    parcel_view, precomputed_summary, selected_parcel_view,
+    area_layer_opacity, parcel_identity, parcel_outline_style,
+    parcel_view, precomputed_summary, selected_parcel_style,
+    selected_parcel_view,
     province_of_district,
     verdict_keys,
 )
@@ -347,7 +348,8 @@ def _tile_url_cache() -> dict:
 
 
 def add_ee_layer(fmap: folium.Map, ee_image: ee.Image, vis_params: dict,
-                 name: str, cache_key: str | None = None) -> None:
+                 name: str, cache_key: str | None = None,
+                 opacity: float = 1.0) -> None:
     url = bounded_cache_get(_tile_url_cache(), cache_key) if cache_key else None
     if url is None:
         url = ee.Image(ee_image).getMapId(vis_params)["tile_fetcher"].url_format
@@ -359,6 +361,7 @@ def add_ee_layer(fmap: folium.Map, ee_image: ee.Image, vis_params: dict,
         name=name,
         overlay=True,
         control=True,
+        opacity=opacity,
     ).add_to(fmap)
 
 def _lookup_geometry(geoms: dict, *names: str):
@@ -2546,6 +2549,12 @@ def main() -> None:
             parcel_identity(_sel_field) if _sel_field else None)
         if _sel_view:
             saved_center, saved_zoom = _sel_view
+        # Parcel focus mode (Nshuti, 27 Dec 2026): a selected parcel
+        # shows in full colour with its red border; village/area
+        # layers and neighbouring parcels fade back so it no longer
+        # looks like the whole village recalculated. Clearing the
+        # selection (selected_field gone) restores full colours.
+        _focus = bool(_sel_field)
         fmap = folium.Map(location=saved_center, zoom_start=saved_zoom,
                           tiles=_OSM_TILES, attr=_OSM_ATTR,
                           prefer_canvas=True)
@@ -2570,7 +2579,8 @@ def main() -> None:
                     "fillColor":   "#ffd700" if is_sector_mode else "#2c7bb6",
                     "color":       "#ff8c00" if is_sector_mode else "#1d4ed8",
                     "weight":      3,
-                    "fillOpacity": 0.15,
+                    "opacity":     0.4 if _focus else 1.0,
+                    "fillOpacity": 0.04 if _focus else 0.15,
                 },
                 tooltip=f"{'Village' if village_id else ('Cell' if cell else 'Sector') if is_sector_mode else 'District'}: {location_label}",
             ).add_to(fmap)
@@ -2589,7 +2599,9 @@ def main() -> None:
                     show=True,
                     style_function=lambda _: {
                         "color": "#7b3294", "weight": 1,
-                        "fillColor": "#7b3294", "fillOpacity": 0.03,
+                        "opacity": 0.3 if _focus else 1.0,
+                        "fillColor": "#7b3294",
+                        "fillOpacity": 0.01 if _focus else 0.03,
                     },
                     tooltip=folium.GeoJsonTooltip(
                         fields=["village"], aliases=["Village (Umudugudu)"]
@@ -2600,15 +2612,18 @@ def main() -> None:
 
         if show_ndvi and ndvi_anomaly is not None:
             add_ee_layer(fmap, ndvi_anomaly, {"min": -2.0, "max": 2.0, "palette": ["d7191c", "fdae61", "ffffbf", "abd9e9", "2c7bb6"]}, "Crop Vigor Z-Score Anomaly",
-                         cache_key=f"ndvi|{district}|{sector}|{cell or ''}|{village_id or ''}|{start_date}|{end_date}")
+                         cache_key=f"ndvi|{district}|{sector}|{cell or ''}|{village_id or ''}|{start_date}|{end_date}",
+                         opacity=area_layer_opacity(_focus))
 
         if show_rain:
             add_ee_layer(fmap, rain_anomaly, {"min": -50, "max": 50, "palette": ["a6611a", "dfc27d", "f5f5f5", "80cdc1", "018571"]}, "Rainfall Anomaly %",
-                         cache_key=f"rain|{district}|{sector}|{cell or ''}|{village_id or ''}|{start_date}|{end_date}")
+                         cache_key=f"rain|{district}|{sector}|{cell or ''}|{village_id or ''}|{start_date}|{end_date}",
+                         opacity=area_layer_opacity(_focus))
 
         if show_soc:
             add_ee_layer(fmap, soc_layer, {"min": 5, "max": 60, "palette": ["f5f5f5", "c7e9c0", "74c476", "238b45", "00441b"]}, "Soil Organic Carbon (g/kg)",
-                         cache_key=f"soc|{district}|{sector}|{cell or ''}|{village_id or ''}")
+                         cache_key=f"soc|{district}|{sector}|{cell or ''}|{village_id or ''}",
+                         opacity=area_layer_opacity(_focus))
 
         parcel_features: list[dict] = []
         parcel_source: str | None = None  # "lais" | "ftw_backup"
@@ -2635,10 +2650,10 @@ def main() -> None:
                             {"type": "FeatureCollection", "features": lais_features},
                             name="LAIS cadastral parcels",
                             show=True,
-                            style_function=lambda _: {
-                                "color": "#111111", "weight": 2,
-                                "fillColor": "#111111", "fillOpacity": 0,
-                            },
+                            # Focus mode: neighbours fade, still
+                            # clickable (clicks resolve by lat/lng).
+                            style_function=lambda _: parcel_outline_style(
+                                False, _focus),
                             tooltip=folium.GeoJsonTooltip(
                                 fields=["upi", "village", "size"],
                                 aliases=["UPI", "Village", "Size"],
@@ -2662,11 +2677,8 @@ def main() -> None:
                                  "features": ftw_features},
                                 name="Predicted fields (FTW backup)",
                                 show=True,
-                                style_function=lambda _: {
-                                    "color": "#111111", "weight": 2,
-                                    "dashArray": "4",
-                                    "fillColor": "#111111", "fillOpacity": 0,
-                                },
+                                style_function=lambda _: parcel_outline_style(
+                                    False, _focus, dashed=True),
                                 tooltip=folium.GeoJsonTooltip(
                                     fields=["area_m2", "confidence"],
                                     aliases=["Predicted area (m²)",
@@ -2710,10 +2722,9 @@ def main() -> None:
             folium.GeoJson(
                 selected_field,
                 name="Selected parcel/field",
-                style_function=lambda _: {
-                    "color": "#ff0000", "weight": 3,
-                    "fillColor": "#ff0000", "fillOpacity": 0.15,
-                },
+                # Red border kept (Nshuti likes it); fill nearly
+                # transparent so parcel colours show full strength.
+                style_function=lambda _: selected_parcel_style(),
             ).add_to(fmap)
         folium.LayerControl(collapsed=False).add_to(fmap)
         fmap.get_root().html.add_child(folium.Element(NDVI_LEGEND_HTML))

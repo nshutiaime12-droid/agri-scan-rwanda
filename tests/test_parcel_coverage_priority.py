@@ -181,7 +181,8 @@ class ParcelViewTests(unittest.TestCase):
         center, zoom = parcel_view(f)
         self.assertAlmostEqual(center[0], -1.9999, places=4)
         self.assertAlmostEqual(center[1], 30.0001, places=4)
-        self.assertEqual(zoom, 18)
+        # Stronger zoom (Nshuti, 27 Dec 2026): cap raised 18 -> 19.
+        self.assertEqual(zoom, 19)
 
     def test_larger_parcel_lower_zoom_capped(self):
         from agriscan_ui import parcel_view
